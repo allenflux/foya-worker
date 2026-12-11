@@ -28,6 +28,7 @@ public class AppConfig {
     public boolean amountsEnabled = false;
     public String sendTime = "09:00";
     public boolean scheduleEnabled = false;
+    public boolean hourlyErrorEnabled = false;
     public boolean llmEnabled = true;
     public String llmBaseUrl = "https://llm.aiaipool.com/v1";
     public String llmApiKey = "";
@@ -91,7 +92,7 @@ public class AppConfig {
         boolean readyBot = telegramBots.stream().anyMatch(TelegramBotConfig::ready);
         boolean legacyReady = !telegramBotsExplicitlyConfigured && telegramBots.isEmpty()
                 && telegramBotToken.matches("[0-9]+:[A-Za-z0-9_-]+");
-        if (scheduleEnabled && !readyBot && !legacyReady)
+        if ((scheduleEnabled || hourlyErrorEnabled) && !readyBot && !legacyReady)
             throw new IllegalArgumentException("启用定时发送前，请配置至少一个已启用机器人的有效 Token，并启用自动发现聊天或填写 Chat ID。");
     }
 

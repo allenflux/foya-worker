@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.*;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -57,6 +58,20 @@ public final class WorkerService implements AutoCloseable {
     }
     private final Path deliveriesFile;
     private final Map<String,Map<String,Object>> deliveries;
+    private final Path hourlyDeliveriesFile;
+    private HourlyDeliveries hourlyDeliveries;
+    private record HourlyDeliveries(long windowEnd, Map<String,String> recipients) {}
+    private static final class HourlyWindow {
+        final ZonedDateTime end;
+        Instant retryAt = Instant.MIN;
+        int attempts;
+        String text;
+
+        HourlyWindow(ZonedDateTime end) { this.end = end; }
+    }
+    private HourlyWindow hourlyWindow;
+    private final TaskQueryService hourlyTasks = new TaskQueryService(Duration.ofMinutes(2));
+    private final ScheduledExecutorService hourlyScheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("hourly-error-scheduler").factory());
     private final Map<String,Integer> failedPullAttempts = new java.util.concurrent.ConcurrentHashMap<>();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("daily-scheduler").factory());
     private final ScheduledExecutorService discoveryScheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("telegram-discovery").factory());
@@ -76,9 +91,20 @@ public final class WorkerService implements AutoCloseable {
         deliveriesFile = dataDir.resolve("deliveries.json");
         deliveries = Files.exists(deliveriesFile) ? Json.MAPPER.readValue(Files.readAllBytes(deliveriesFile),
                 new com.fasterxml.jackson.core.type.TypeReference<>() {}) : new LinkedHashMap<>();
+        hourlyDeliveriesFile = dataDir.resolve("hourly-error-deliveries.json");
+        try {
+            HourlyDeliveries saved = Files.exists(hourlyDeliveriesFile)
+                    ? Json.MAPPER.readValue(Files.readAllBytes(hourlyDeliveriesFile), HourlyDeliveries.class)
+                    : new HourlyDeliveries(0, Map.of());
+            if (saved == null || saved.recipients() == null) throw new IOException("小时发送记录格式异常");
+            hourlyDeliveries = saved;
+        } catch (IOException e) {
+            jobs.log("error", "小时异常监控的投递记录无法读取，小时推送已暂停。");
+        }
     }
     public void startScheduler() {
         scheduler.scheduleWithFixedDelay(this::scheduledTick, 5, 30, TimeUnit.SECONDS);
+        hourlyScheduler.scheduleWithFixedDelay(() -> hourlyErrorTick(Instant.now()), 5, 15, TimeUnit.SECONDS);
         discoveryScheduler.scheduleWithFixedDelay(() -> {
             try { directory.poll(configs.snapshot().telegramBots, message -> jobs.log("info", message)); }
             catch (Exception e) { jobs.log("warn", "Telegram 接收会话登记失败：" + JobManager.safeError(e)); }
@@ -171,7 +197,7 @@ public final class WorkerService implements AutoCloseable {
             for (String chat : chats) {
                 AppConfig target = Json.MAPPER.convertValue(config, AppConfig.class);
                 target.telegramBotToken = bot.token; target.telegramChatId = chat; target.telegramThreadId = bot.threadId;
-                targets.putIfAbsent(deliveryKey(target, LocalDate.of(2000, 1, 1)), new DeliveryTarget(bot, target));
+                targets.putIfAbsent(recipientKey(target, config.timezone), new DeliveryTarget(bot, target));
             }
         }
         return List.copyOf(targets.values());
@@ -213,11 +239,86 @@ public final class WorkerService implements AutoCloseable {
     }
     private synchronized boolean alreadyAttempted(String key) { return deliveries.containsKey(key); }
     private static String deliveryKey(AppConfig config, LocalDate endDate) {
+        return endDate + ":" + recipientKey(config, config.timezone);
+    }
+    private static String recipientKey(AppConfig config, String timezone) {
+        return digest(timezone + "\n" + config.telegramChatId + "\n" + config.telegramThreadId + "\n" + config.telegramBotToken);
+    }
+    void hourlyErrorTick(Instant now) {
         try {
-            String scope = config.timezone + "\n" + config.telegramChatId + "\n" + config.telegramThreadId + "\n" + config.telegramBotToken;
-            String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(scope.getBytes(StandardCharsets.UTF_8)));
-            return endDate + ":" + hash;
-        } catch (Exception e) { throw new IllegalStateException(e); }
+            AppConfig config = configs.snapshot();
+            if (!config.hourlyErrorEnabled || hourlyDeliveries == null) return;
+            ZoneId zone = HourlyErrorReport.SHANGHAI;
+            ZonedDateTime end = now.atZone(zone).truncatedTo(ChronoUnit.HOURS);
+            long windowEnd = end.toEpochSecond();
+            if (windowEnd < hourlyDeliveries.windowEnd()) return;
+            Map<String,String> attempted = windowEnd == hourlyDeliveries.windowEnd() ? hourlyDeliveries.recipients() : Map.of();
+            List<DeliveryTarget> due = targets(config).stream()
+                    .filter(target -> !attempted.containsKey(recipientKey(target.config(), zone.getId())))
+                    .toList();
+            if (due.isEmpty()) return;
+
+            if (hourlyWindow == null || !hourlyWindow.end.equals(end)) hourlyWindow = new HourlyWindow(end);
+            if (hourlyWindow.text == null) {
+                if (hourlyWindow.attempts >= 3 || now.isBefore(hourlyWindow.retryAt)) return;
+                hourlyWindow.attempts++;
+                hourlyWindow.retryAt = now.plusSeconds(300);
+                ZonedDateTime start = end.minusHours(1);
+                try {
+                    var report = HourlyErrorReport.build(config, start, end, hourlyTasks.failedTasks(config, start, end));
+                    hourlyWindow.text = hourlyReportText(config, report);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                } catch (Exception e) {
+                    String reason = JobManager.safeError(e);
+                    jobs.log("error", "小时异常统计读取失败（第 " + hourlyWindow.attempts + "/3 次）：" + reason);
+                    if (hourlyWindow.attempts < 3) return;
+                    hourlyWindow.text = HourlyErrorReport.unavailable(start, end, redactSecrets(reason));
+                }
+            }
+            for (DeliveryTarget target : due) {
+                if (Thread.currentThread().isInterrupted()) return;
+                deliverHourly(target, windowEnd, recipientKey(target.config(), zone.getId()), hourlyWindow.text);
+            }
+        } catch (IOException e) {
+            jobs.log("error", "小时异常监控无法保存投递记录：" + JobManager.safeError(e));
+        } catch (RuntimeException e) {
+            jobs.log("error", "小时异常监控执行失败：" + JobManager.safeError(e));
+        }
+    }
+    private String hourlyReportText(AppConfig config, HourlyErrorReport.Report report) {
+        if (report.failureCount() == 0 || !config.llmEnabled || config.llmApiKey.isBlank()) return report.text();
+        try {
+            LlmClient.Summary summary = llm.summarizeHourlyErrors(config, report.metrics());
+            if ("success".equals(summary.status()) && !summary.text().isBlank())
+                return report.text() + "\n\n【AI 排查建议】\n" + redactSecrets(summary.text());
+            if (!Thread.currentThread().isInterrupted()) jobs.log("warn", "小时异常监控的 AI 排查建议不可用：" + summary.message());
+        } catch (RuntimeException e) {
+            jobs.log("warn", "小时异常监控的 AI 排查建议生成失败，已保留原始统计。");
+        }
+        return report.text();
+    }
+    private void deliverHourly(DeliveryTarget target, long windowEnd, String key, String text) throws IOException {
+        String logLabel = "小时异常监控 · " + target.bot().name + " → " + target.config().telegramChatId;
+        saveHourlyDelivery(windowEnd, key, "sending");
+        try {
+            telegram.sendReport(target.config(), text);
+        } catch (Exception e) {
+            jobs.log("error", logLabel + " 投递失败或待确认：" + JobManager.safeError(e));
+            if (!Thread.currentThread().isInterrupted()) saveHourlyDelivery(windowEnd, key, "needs_review");
+            return;
+        }
+        saveHourlyDelivery(windowEnd, key, "sent");
+        jobs.log("info", logLabel + " 已发送");
+    }
+    private void saveHourlyDelivery(long windowEnd, String key, String status) throws IOException {
+        Map<String,String> recipients = new LinkedHashMap<>();
+        if (windowEnd == hourlyDeliveries.windowEnd()) recipients.putAll(hourlyDeliveries.recipients());
+        recipients.put(key, status);
+        HourlyDeliveries next = new HourlyDeliveries(windowEnd, recipients);
+        FilesSupport.writeJson(hourlyDeliveriesFile, next);
+        hourlyDeliveries = next;
     }
     private void scheduledTick() {
         try {
@@ -546,7 +647,7 @@ public final class WorkerService implements AutoCloseable {
     @Override public void close() {
         aiTasks.values().forEach(task -> task.stop("cancelled", "服务已停止，AI 总结已取消。"));
         aiDeadlines.shutdownNow(); aiThreads.shutdownNow();
-        discoveryScheduler.shutdownNow(); scheduler.shutdownNow(); jobs.close();
+        discoveryScheduler.shutdownNow(); hourlyScheduler.shutdownNow(); scheduler.shutdownNow(); jobs.close();
     }
     public static final class MissingCacheException extends IOException { public MissingCacheException(String message) { super(message); } }
 }

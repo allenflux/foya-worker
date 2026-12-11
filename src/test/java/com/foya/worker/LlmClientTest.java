@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -122,6 +123,62 @@ class LlmClientTest {
         assertEquals("E_LIMIT", evidence.path("diagnostics").path("errorCodesTop5").path(0).path("code").asText());
         for (String raw : List.of("RAW_ERROR_MUST_NOT_SEND", "NEGATIVE_PROMPT_MUST_NOT_SEND", "PRIVATE_TOKEN_MUST_NOT_SEND", "RAW_TASK_MUST_NOT_SEND", "PRIVATE_KEY_MUST_NOT_SEND"))
             assertFalse(request.toString().contains(raw), raw);
+    }
+
+    private static Map<String, Object> hourlyEvidence() {
+        return new HashMap<>(Map.of("windowStart", "2026-12-09T20:00:00Z", "windowEnd", "2026-12-09T21:00:00Z",
+                "timezone", "Asia/Shanghai", "totalFailures", 8, "errorSignatures", 7));
+    }
+
+    @Test
+    void hourlyBriefSendsOnlyBoundedCountsAndAsksForEvidenceBasedNetworkChecks() throws Exception {
+        List<JsonNode> requests = new CopyOnWriteArrayList<>();
+        AppConfig config = start(exchange -> {
+            requests.add(Json.MAPPER.readTree(exchange.getRequestBody()));
+            reply(exchange, 200, completion("【可能原因与核查】核对监听端口和代理路由。"));
+        });
+        String uuid = "f68af5b2-b012-4319-97a0-3ef9d0b86009";
+        Map<String, Object> evidence = hourlyEvidence();
+        evidence.put("samples", List.of(Map.of("uuid", uuid, "error_detail", "RAW_ERROR_NO_LLM")));
+        evidence.put("errorTypes", List.of(Map.of("name", "HTTP 连接被拒绝", "count", 2, "example", "RAW_EXAMPLE_NO_LLM"),
+                Map.of("name", uuid, "count", 2), Map.of("name", API_KEY, "count", 1)));
+        evidence.put("taskTypes", java.util.stream.IntStream.range(0, 25)
+                .mapToObj(i -> Map.of("name", "workflow_" + i, "count", 1)).toList());
+        evidence.put("workflowNames", List.of(Map.of("name", "字幕生成【多语】工作流", "count", 2)));
+        evidence.put("errorTypesByTaskType", List.of(Map.of("name", "HTTP 连接被拒绝", "taskType", "generate_subtitle_render", "count", 2,
+                "uuid", uuid, "message", "RAW_CROSS_TAB_NO_LLM")));
+
+        assertEquals("success", new LlmClient().summarizeHourlyErrors(config, evidence).status());
+        JsonNode messages = requests.getFirst().path("messages");
+        String system = messages.path(0).path("content").asText();
+        assertTrue(system.contains("TCP 建连"));
+        assertTrue(system.contains("有待核实"));
+        String user = messages.path(1).path("content").asText();
+        for (String privateValue : List.of(uuid, API_KEY, "RAW_ERROR_NO_LLM", "RAW_EXAMPLE_NO_LLM", "RAW_CROSS_TAB_NO_LLM"))
+            assertFalse(user.contains(privateValue));
+        JsonNode counts = Json.MAPPER.readTree(user);
+        assertEquals(8, counts.path("totalFailures").asInt());
+        assertEquals(7, counts.path("errorSignatures").asInt());
+        assertEquals(1, counts.path("errorTypes").size());
+        assertEquals(20, counts.path("taskTypes").size());
+        assertEquals("字幕生成【多语】工作流", counts.path("workflowNames").get(0).path("name").asText());
+        assertEquals("generate_subtitle_render", counts.path("errorTypesByTaskType").get(0).path("taskType").asText());
+    }
+
+    @Test
+    void hourlyBriefBoundsRetryAfterEvenWhenConfiguredTimeoutIsLonger() throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        AppConfig config = start(exchange -> {
+            attempts.incrementAndGet();
+            exchange.getResponseHeaders().set("Retry-After", "21");
+            reply(exchange, 503, "{}");
+        });
+        config.llmTimeoutSeconds = 120;
+        var result = assertTimeoutPreemptively(Duration.ofSeconds(4), () -> new LlmClient().summarizeHourlyErrors(config, hourlyEvidence()));
+        assertEquals("failed", result.status());
+        assertEquals("", result.text());
+        assertTrue(result.message().contains("小时异常统计照常保留"));
+        assertEquals(1, attempts.get());
     }
 
     @Test

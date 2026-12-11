@@ -201,6 +201,22 @@ class ConfigStoreTest {
     }
 
     @Test
+    void hourlyErrorsUseAnIndependentSwitchAndRequireAnEnabledBot() throws Exception {
+        Files.writeString(directory.resolve("config.json"), "{}");
+        ConfigStore store = new ConfigStore(directory);
+        assertFalse(store.snapshot().hourlyErrorEnabled);
+        assertThrows(IllegalArgumentException.class, () -> store.update(Json.MAPPER.valueToTree(Map.of("hourlyErrorEnabled", "true"))));
+        assertThrows(IllegalArgumentException.class, () -> store.update(Json.MAPPER.valueToTree(Map.of("hourlyErrorEnabled", true))));
+
+        store.update(Json.MAPPER.valueToTree(Map.of("hourlyErrorEnabled", true, "telegramBots", List.of(
+                Map.of("id", "error-bot", "token", "123:ERROR_BOT_TOKEN")))));
+        ConfigStore restarted = new ConfigStore(directory);
+        assertTrue(restarted.snapshot().hourlyErrorEnabled);
+        assertFalse(restarted.snapshot().scheduleEnabled);
+        assertEquals(true, restarted.publicConfig().get("hourlyErrorEnabled"));
+    }
+
+    @Test
     void invalidBotListNeverOverwritesLastValidConfiguration() throws Exception {
         ConfigStore store = new ConfigStore(directory);
         store.update(Json.MAPPER.valueToTree(Map.of("telegramBots", List.of(Map.of("id", "bot-a", "token", "123:TOKEN")))));

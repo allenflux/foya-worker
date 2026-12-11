@@ -52,8 +52,7 @@ public final class TaskDiagnostics {
             statuses.get(status).add(createdMinutes, updatedMinutes);
             String rawTaskType = text(row, "task_type", "taskType", "type");
             String taskType = label(rawTaskType, secrets, "未提供类型");
-            String workflowName = text(row, "workflow_name", "workflowName");
-            if (workflowName.isBlank()) workflowName = Objects.toString(config.workflowNames.get(rawTaskType), "");
+            String workflowName = workflowName(config, row, rawTaskType);
             Workflow workflow = new Workflow(label(workflowName, secrets, "未提供名称"), taskType);
             workflows.computeIfAbsent(workflow, ignored -> new Group()).add(createdMinutes, updatedMinutes);
             if (FAILED_STATUS.equals(status)) failedWorkflows.merge(workflow, 1L, Long::sum);
@@ -225,7 +224,12 @@ public final class TaskDiagnostics {
         }
         return "";
     }
-    private static List<String> secrets(AppConfig config) {
+    static String workflowName(AppConfig config, JsonNode row, String taskType) {
+        String name = text(row, "workflow_name", "workflowName");
+        if (name.isBlank()) name = text(row.path("workflow"), "name", "workflow_name", "workflowName");
+        return name.isBlank() ? Objects.toString(config.workflowNames.get(taskType), "") : name;
+    }
+    static List<String> secrets(AppConfig config) {
         List<String> values = new ArrayList<>();
         values.add(config.p0ApiKey); values.add(config.llmApiKey); values.add(config.telegramBotToken);
         if (config.telegramBots != null) config.telegramBots.forEach(bot -> { if (bot != null) values.add(bot.token); });
@@ -241,7 +245,7 @@ public final class TaskDiagnostics {
         if (clean.isBlank()) return fallback;
         return clean.length() <= 180 ? clean : clean.substring(0, 179) + "…";
     }
-    private static String errorCode(JsonNode row, List<String> secrets) {
+    static String errorCode(JsonNode row, List<String> secrets) {
         String code = text(row, "error_code", "errorCode");
         if (code.isBlank() && row.path("error").isObject()) code = text(row.path("error"), "code", "error_code");
         if (code.isBlank() || Set.of("0", "none", "null", "false").contains(code.toLowerCase(Locale.ROOT))) return "";

@@ -84,6 +84,8 @@ public final class ConfigStore {
             }
             if (field.getKey().equals("amountsEnabled") && !field.getValue().isBoolean())
                 throw new IllegalArgumentException("金额统计开关应为布尔值。");
+            if (field.getKey().equals("hourlyErrorEnabled") && !field.getValue().isBoolean())
+                throw new IllegalArgumentException("小时错误监控开关应为布尔值。");
             if (List.of("p0ApiKey", "telegramBotToken", "llmApiKey").contains(field.getKey())) {
                 if (!field.getValue().isTextual()) throw new IllegalArgumentException("密钥配置应为字符串。");
                 if (field.getValue().asText().isBlank()) continue;

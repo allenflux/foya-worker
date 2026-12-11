@@ -325,7 +325,7 @@ const botCopy = {
   chat:['手动 Chat ID（可选）','Manual chat ID (optional)'],
   chatPlaceholder:['-100… 或 @channel','-100… or @channel'],
   thread:['话题 ID（可选）','Topic ID (optional)'],
-  time:['发送时间（留空用默认）','Send time (blank uses default)'],
+  time:['日报发送时间（留空用默认）','Daily delivery time (blank uses default)'],
   clear:['清除已保存 Token','Clear saved token']
 };
 const botText = (key) => appText(...botCopy[key]);
@@ -417,6 +417,7 @@ function renderConfig(config) {
     if (config[name] != null && form.elements[name]) form.elements[name].value = config[name];
   }
   form.elements.scheduleEnabled.checked = Boolean(config.scheduleEnabled);
+  form.elements.hourlyErrorEnabled.checked = Boolean(config.hourlyErrorEnabled);
   form.elements.llmEnabled.checked = Boolean(config.llmEnabled);
   state.summary = null;
   form.elements.p0ApiKey.value = '';
@@ -666,6 +667,7 @@ function configPayload(includeBots=true) {
   payload.p0MaxAttempts = Number(form.elements.p0MaxAttempts.value);
   if (!Number.isInteger(payload.p0MaxAttempts) || payload.p0MaxAttempts < 1 || payload.p0MaxAttempts > 50) throw new Error(appText('每页最多尝试次数应为 1–50 之间的整数。','Enter a whole number from 1 to 50 for page attempts.'));
   payload.scheduleEnabled = form.elements.scheduleEnabled.checked;
+  payload.hourlyErrorEnabled = form.elements.hourlyErrorEnabled.checked;
   payload.llmEnabled = form.elements.llmEnabled.checked;
   payload.llmTimeoutSeconds = Number(form.elements.llmTimeoutSeconds.value);
   if (!Number.isInteger(payload.llmTimeoutSeconds) || payload.llmTimeoutSeconds < 5 || payload.llmTimeoutSeconds > 300) throw new Error(appText('模型生成时限应为 5–300 秒之间的整数。','Enter a whole number from 5 to 300 seconds for the model timeout.'));

@@ -4,12 +4,21 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.TextNode;
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLHandshakeException;
 import java.io.IOException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URLEncoder;
+import java.net.UnknownHostException;
 import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import java.nio.channels.UnresolvedAddressException;
 import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.*;
@@ -77,6 +86,7 @@ public final class TaskQueryService {
         TaskNotFoundException() { super("未找到匹配的 P0 任务。"); }
     }
     private static final int DIAGNOSTIC_RECORDS_PER_STATUS = 500;
+    private static final int MAX_QUERY_PAGES = 100;
     private static final List<Integer> DIAGNOSTIC_STATUSES = List.of(-1, 0, 1, 3);
     private static final class DiagnosticSample {
         final List<JsonNode> rows = new ArrayList<>();
@@ -323,6 +333,24 @@ public final class TaskQueryService {
         return parts;
     }
 
+    /** Full failure snapshot for the monitor. A partial read is unsuitable for a scheduled report. */
+    List<JsonNode> failedTasks(AppConfig config, ZonedDateTime startInclusive, ZonedDateTime endExclusive) throws Exception {
+        if (!endExclusive.isAfter(startInclusive)) throw new IllegalArgumentException("错误统计的结束时间必须晚于开始时间。");
+        ZoneId zone = ZoneId.of(config.timezone);
+        Window window = new Window(startInclusive.withZoneSameInstant(zone),
+                endExclusive.withZoneSameInstant(zone).minusNanos(1), Map.of());
+        String apiKey = P0Client.resolveApiKey(config);
+        DiagnosticSample result = new DiagnosticSample();
+        sampleStatus(config, apiKey, window, -1, rangeDeadline(window), result, Integer.MAX_VALUE, 1000);
+        if (!result.complete) throw new IOException("P0 失败任务未完整读取。");
+        for (JsonNode row : result.rows) {
+            if (createdTime(row).isBlank()) throw new IOException("P0 失败任务缺少创建时间，无法校验小时窗口。");
+            String status = text(row, "status", "task_status", "taskStatus");
+            if (!status.isBlank() && !"-1".equals(status)) throw new IOException("P0 返回了非失败状态的任务。");
+        }
+        return result.rows();
+    }
+
     /** Bounded drill-down of non-success tasks; source rows are never returned by this endpoint. */
     public Map<String,Object> diagnostics(AppConfig config, Map<String,String> params) throws Exception {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
@@ -387,9 +415,11 @@ public final class TaskQueryService {
     private void sampleStatus(AppConfig config, String apiKey, Window window, int status, long deadline,
                               DiagnosticSample sample, int maxRecords, int pageSize) throws Exception {
         Set<String> signatures = new HashSet<>(), recordIds = new HashSet<>();
-        for (int page = 1; page <= 100; page++) {
+        for (int page = 1; page <= MAX_QUERY_PAGES; page++) {
             Page result = request(config, apiKey, window, status, page, pageSize, deadline);
             if (page == 1) pageSize = result.pageSize();
+            if (result.pageSize() != pageSize || result.rows().size() > pageSize)
+                throw new IOException("P0 返回的分页大小不一致。");
             synchronized (sample) {
                 if (sample.error != null) return; // A deadline decision cannot be reversed by a late page.
                 if (result.total() != null) {
@@ -442,7 +472,7 @@ public final class TaskQueryService {
         long count = 0;
         Set<String> signatures = new HashSet<>();
         Set<String> recordIds = new HashSet<>();
-        for (int page = 1; page <= 100; page++) {
+        for (int page = 1; page <= MAX_QUERY_PAGES; page++) {
             Page result = request(config, key, window, status, page, 1000, deadline);
             List<String> signature = result.rows().stream().map(JsonNode::toString).sorted().toList();
             if (!result.rows().isEmpty() && !signatures.add(signature.toString()))
@@ -491,7 +521,7 @@ public final class TaskQueryService {
             for (var filter : window.filters().entrySet())
                 if (row.hasNonNull(filter.getKey()) && !filter.getValue().equals(row.path(filter.getKey()).asText()))
                     throw new IOException("p0 返回任务与筛选条件不一致，已停止查询。");
-            String created = text(row, "created_at", "create_time", "created_time", "createdAt", "createTime", "createdTime");
+            String created = createdTime(row);
             if (!created.isBlank()) {
                 Instant time = P0Client.parseTime(created, window.start().getZone());
                 if (time.isBefore(window.start().toInstant()) || time.isAfter(window.end().toInstant()))
@@ -499,6 +529,10 @@ public final class TaskQueryService {
             }
         }
         return decoded;
+    }
+
+    private static String createdTime(JsonNode row) {
+        return text(row, "created_at", "create_time", "created_time", "createdAt", "createTime", "createdTime", "created_on", "createdOn");
     }
 
     private HttpResponse<String> get(URI uri, String key, long deadline, boolean taskList) throws Exception {
@@ -515,8 +549,7 @@ public final class TaskQueryService {
             catch (InterruptedException e) { Thread.currentThread().interrupt(); throw e; }
             catch (TimeoutException | ExecutionException e) {
                 if (attempt == 0) continue;
-                throw new IOException("P0 查询超时或网络异常，"
-                        + (taskList ? "请缩短时间段后重试。" : "请稍后重试。"));
+                throw new IOException(transportFailure(e) + "，请稍后重试。");
             } finally { if (!future.isDone()) future.cancel(true); }
             int code = response.statusCode();
             if (attempt != 0 || (code != 408 && code != 429 && code < 500)) return response;
@@ -525,6 +558,24 @@ public final class TaskQueryService {
             Thread.sleep(delay);
         }
         throw new IOException("P0 查询失败，请稍后重试。");
+    }
+
+    static String transportFailure(Throwable failure) {
+        boolean timedOut = false, failedToConnect = false;
+        // HttpClient can wrap an unresolved address in a generic ConnectException.
+        for (int depth = 0; failure != null && depth < 8; depth++, failure = failure.getCause()) {
+            if (failure instanceof UnknownHostException || failure instanceof UnresolvedAddressException)
+                return "P0 主机名解析失败";
+            if (failure instanceof HttpConnectTimeoutException) return "P0 建立连接超时";
+            if (failure instanceof SSLHandshakeException) return "P0 TLS 握手失败";
+            if (failure instanceof SSLException) return "P0 TLS 连接异常";
+            if (failure instanceof NoRouteToHostException) return "P0 到上游的网络路由不可达";
+            if (failure instanceof TimeoutException || failure instanceof HttpTimeoutException || failure instanceof SocketTimeoutException)
+                timedOut = true;
+            if (failure instanceof ConnectException) failedToConnect = true;
+        }
+        if (timedOut) return "P0 等待 HTTP 请求完成超时";
+        return failedToConnect ? "P0 无法建立连接" : "P0 查询遇到网络异常";
     }
 
     private static JsonNode readResponse(HttpResponse<String> response) throws IOException {

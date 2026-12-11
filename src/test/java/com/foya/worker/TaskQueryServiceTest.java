@@ -5,11 +5,14 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import javax.net.ssl.SSLHandshakeException;
 import java.net.*;
 import java.net.http.*;
+import java.nio.channels.UnresolvedAddressException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.ZonedDateTime;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -70,6 +73,61 @@ class TaskQueryServiceTest {
         assertEquals("渠道名称", result.path("items").get(0).path("channelName").asText());
         assertEquals("工作流名称", result.path("items").get(0).path("workflowName").asText());
         assertEquals("full content", result.path("items").get(0).path("prompt").asText());
+    }
+
+    @Test void hourlyFailuresFollowEveryPageAndPreserveFullRecordUuids() throws Exception {
+        String firstUuid = "f68af5b2-b012-4319-97a0-3ef9d0b86009";
+        String secondUuid = "a143c97a-2aa1-4bd8-be62-7f79b0da93a4";
+        List<Map<String, String>> requests = new CopyOnWriteArrayList<>();
+        serve(query -> {
+            requests.add(query);
+            boolean first = "1".equals(query.get("page"));
+            return Json.MAPPER.valueToTree(Map.of("total_count", 2, "tasks", List.of(Map.of(
+                    "uuid", first ? firstUuid : secondUuid, "task_id", "shared-business-id", "status", -1,
+                    "created_at", first ? "2026-12-10T23:59:59.999999" : "2026-12-10T23:00:00.000000")))).toString();
+        });
+        ZonedDateTime end = ZonedDateTime.parse("2026-12-11T00:00:00+08:00[Asia/Shanghai]");
+        List<JsonNode> rows = new TaskQueryService().failedTasks(config, end.minusHours(1), end);
+        assertEquals(List.of(firstUuid, secondUuid), rows.stream().map(row -> row.path("uuid").asText()).toList());
+        assertEquals(List.of("1000", "1"), requests.stream().map(query -> query.get("page_size")).toList());
+        for (var query : requests) {
+            assertEquals("-1", query.get("status"));
+            assertEquals("2026-12-10T23:00:00.000000", query.get("start_time"));
+            assertEquals("2026-12-10T23:59:59.999999", query.get("end_time"));
+        }
+    }
+
+    @Test void hourlyFailuresRejectMissingPagesInsteadOfReturningPartialCounts() throws Exception {
+        serve(query -> "1".equals(query.get("page"))
+                ? "{\"total_count\":2,\"tasks\":[{\"uuid\":\"first\",\"status\":-1,\"created_at\":\"2026-11-04T10:30:00\"}]}"
+                : "{\"total_count\":2,\"tasks\":[]}");
+        ZonedDateTime start = ZonedDateTime.parse("2026-11-04T10:00:00+08:00[Asia/Shanghai]");
+        assertThrows(java.io.IOException.class, () -> new TaskQueryService().failedTasks(config, start, start.plusHours(1)));
+    }
+
+    @Test void hourlyFailuresRejectRecordsAtTheNextHourBoundary() throws Exception {
+        serve(query -> "{\"total_count\":1,\"tasks\":[{\"uuid\":\"next\",\"status\":-1,\"created_at\":\"2026-11-04T11:00:00\"}]}");
+        ZonedDateTime start = ZonedDateTime.parse("2026-11-04T10:00:00+08:00[Asia/Shanghai]");
+        assertThrows(java.io.IOException.class, () -> new TaskQueryService().failedTasks(config, start, start.plusHours(1)));
+    }
+
+    @Test void hourlyFailuresRejectEmptyPagesThatClaimMoreRowsWithoutATotal() throws Exception {
+        serve(query -> "{\"has_more\":true,\"tasks\":[]}");
+        ZonedDateTime start = ZonedDateTime.parse("2026-11-04T10:00:00+08:00[Asia/Shanghai]");
+        assertThrows(java.io.IOException.class, () -> new TaskQueryService().failedTasks(config, start, start.plusHours(1)));
+    }
+
+    @Test void transportDiagnosticsIdentifyObservedStagesWithoutExposingProviderDetails() {
+        String upstreamDetail = "https://private-p0.example.test/"
+                + "?auth=private-value";
+        var noAddress = new ConnectException(upstreamDetail);
+        noAddress.initCause(new UnresolvedAddressException());
+        assertEquals("P0 主机名解析失败", TaskQueryService.transportFailure(new ExecutionException(noAddress)));
+        assertEquals("P0 建立连接超时", TaskQueryService.transportFailure(new HttpConnectTimeoutException(upstreamDetail)));
+        assertEquals("P0 TLS 握手失败", TaskQueryService.transportFailure(new SSLHandshakeException(upstreamDetail)));
+        assertEquals("P0 等待 HTTP 请求完成超时", TaskQueryService.transportFailure(new TimeoutException(upstreamDetail)));
+        assertEquals("P0 无法建立连接", TaskQueryService.transportFailure(new ConnectException(upstreamDetail)));
+        assertEquals("P0 查询遇到网络异常", TaskQueryService.transportFailure(new java.io.IOException(upstreamDetail)));
     }
 
     @Test void actualWorkflowNamesTakePriorityAndMissingNamesDoNotRepeatTaskType() throws Exception {
