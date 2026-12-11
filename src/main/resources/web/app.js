@@ -587,7 +587,30 @@ function renderHourlyPreview(monitor) {
   status.textContent = monitor.previewState === 'loading' ? appText('正在读取 P0 任务并生成预览…','Loading P0 tasks and generating the preview…')
     : monitor.previewState === 'error' ? appText('预览未生成，可重试。','Preview unavailable. Try again.')
     : monitor.view === 'hourly-errors' ? appText('点击「预览上一小时」加载统计。','Select “Preview last hour” to load statistics.')
-    : appText('点击「预览当前 Pending」查询处理中任务总数。','Select “Preview pending count” to see the current processing total.');
+    : appText('点击「预览今日 Pending」查看总数及各 task_type 的数量。','Select “Preview today’s pending tasks” to see the total and counts by task_type.');
+  renderPendingBreakdown(monitor.view === 'hourly-pending' ? monitor.preview : null);
+}
+
+function renderPendingBreakdown(preview) {
+  const counts = preview?.byTaskType;
+  $('#hourly-pending-breakdown').hidden = !counts;
+  $('#hourly-pending-total').textContent = counts ? number(preview.pendingCount) : '';
+  const rows = document.createDocumentFragment();
+  if (counts) {
+    const sorted = Object.entries(counts).sort(([firstType,firstCount],[secondType,secondCount]) =>
+      secondCount - firstCount || firstType.localeCompare(secondType,'en'));
+    for (const [taskType,count] of sorted) {
+      const row = document.createElement('tr');
+      const typeCell = row.insertCell();
+      typeCell.className = 'text-break';
+      typeCell.textContent = taskType;
+      const countCell = row.insertCell();
+      countCell.className = 'text-end text-nowrap';
+      countCell.textContent = number(count);
+      rows.append(row);
+    }
+  }
+  $('#hourly-pending-rows').replaceChildren(rows);
 }
 
 function renderHourlySendState(monitor) {
@@ -605,12 +628,12 @@ function renderHourlyView(monitor=activeHourly()) {
   const pending = monitor.view === 'hourly-pending';
   $('#hourly-errors-title').textContent = appText(...viewNames[monitor.view]);
   $('#hourly-description').textContent = pending
-    ? appText('查看当前所有处理中（P0 status=0）任务的总数。','See the total number of tasks currently processing (P0 status 0).')
+    ? appText('统计北京时间当天 00:00 起创建、查询时仍在处理（P0 status=0）的任务，显示总数及各 task_type 的数量。','Counts tasks created since 00:00 Beijing time today that still have P0 status 0 at query time. Shows the total and counts by task_type.')
     : appText('查看上一完整小时内创建、查询时为失败的任务。统计窗口使用北京时间。','See tasks created in the previous full hour that are currently failed. The report uses Beijing time.');
   $('#hourly-schedule-hint').textContent = pending
-    ? appText('从下一个北京时间整点开始，每小时向已配置的接收会话发送当时的 Pending 总数。','Starting at the next Beijing hour boundary, send the current pending-task total to configured recipients every hour.')
+    ? appText('从下一个北京时间整点开始，每小时向已配置的接收会话发送今日 Pending 汇总。','Starting at the next Beijing hour boundary, send today’s pending-task report to configured recipients every hour.')
     : appText('从下一个北京时间整点开始，向当时已配置的接收会话发送前一完整小时的异常汇总。','Starting at the next Beijing hour boundary, send the previous full hour’s error report to the recipients configured at that time.');
-  $('#hourly-preview-label').textContent = pending ? appText('预览当前 Pending','Preview pending count') : appText('预览上一小时','Preview last hour');
+  $('#hourly-preview-label').textContent = pending ? appText('预览今日 Pending','Preview today’s pending tasks') : appText('预览上一小时','Preview last hour');
   $('#hourly-settings-link').textContent = pending ? appText('管理机器人','Manage bots') : appText('管理机器人与 AI 配置','Manage bots and AI settings');
   $('#hourly-ai-controls').classList.toggle('hidden',pending);
   renderHourlyTargets(monitor);

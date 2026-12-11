@@ -33,6 +33,7 @@ class WorkerHourlyPendingTest {
     private HttpServer server;
     private URI base;
     private volatile boolean pendingUnavailable;
+    private volatile boolean includeMorePendingTypes;
     private final List<String> p0Queries = new CopyOnWriteArrayList<>();
     private final List<JsonNode> messages = new CopyOnWriteArrayList<>();
 
@@ -46,11 +47,14 @@ class WorkerHourlyPendingTest {
                 reply(exchange, 400, Map.of("error", "RAW_UPSTREAM_FAILURE"));
                 return;
             }
-            String created = status == 0 ? "2026-12-01T00:00:00Z"
-                    : LocalDateTime.parse(parameter(query, "start_time")).plusMinutes(15).toInstant(ZoneOffset.UTC).toString();
+            LocalDateTime start = LocalDateTime.parse(parameter(query, "start_time"));
+            String created = (status == 0 ? start : start.plusMinutes(15)).toInstant(ZoneOffset.UTC).toString();
             var row = Map.of("uuid", UUID, "status", status, "created_at", created,
                     "task_type", "generate_subtitle_render", "workflow_name", "字幕渲染", "prompt", "PRIVATE_TASK_TEXT");
-            reply(exchange, 200, Map.of("data", Map.of("list", List.of(row), "total", 1)));
+            var rows = includeMorePendingTypes && status == 0 ? List.of(row, Map.of(
+                    "uuid", "adbcd533-7670-441a-9a45-4e33c88f848c", "status", status, "created_at", created,
+                    "task_type", "video_remove_watermark_bernini")) : List.of(row);
+            reply(exchange, 200, Map.of("data", Map.of("list", rows, "total", rows.size())));
         });
         server.createContext("/bot", exchange -> {
             messages.add(Json.MAPPER.readTree(exchange.getRequestBody()));
@@ -80,13 +84,14 @@ class WorkerHourlyPendingTest {
         assertEquals("2026-12-09T20:00:00.000000", parameter(p0Queries.getFirst(), "start_time"));
         assertEquals("2026-12-09T20:59:59.999999", parameter(p0Queries.getFirst(), "end_time"));
         assertEquals("0", parameter(p0Queries.getLast(), "status"));
-        assertFalse(p0Queries.getLast().contains("start_time"));
-        assertFalse(p0Queries.getLast().contains("end_time"));
+        assertEquals("2026-12-09T16:00:00.000000", parameter(p0Queries.getLast(), "start_time"));
+        assertEquals("2026-12-09T21:00:00.000000", parameter(p0Queries.getLast(), "end_time"));
         assertEquals(2, messages.size());
         assertEquals("-100111", messages.getLast().path("chat_id").asText());
         assertEquals("HTML", messages.getLast().path("parse_mode").asText());
         assertTrue(text(0).contains("失败总数: 1"), text(0));
         assertTrue(text(1).contains("Pending 总数: 1"), text(1));
+        assertTrue(text(1).contains("generate_subtitle_render: 1"), text(1));
         assertFalse(text(1).contains(UUID) || text(1).contains("PRIVATE_TASK_TEXT"), text(1));
 
         JsonNode pending = ledger("hourly-pending-deliveries.json");
@@ -102,7 +107,23 @@ class WorkerHourlyPendingTest {
         }
         assertEquals(3, messages.size());
         assertEquals("0", parameter(p0Queries.getLast(), "status"));
-        assertFalse(p0Queries.getLast().contains("start_time"));
+        assertEquals("2026-12-09T16:00:00.000000", parameter(p0Queries.getLast(), "start_time"));
+        assertEquals("2026-12-09T22:00:00.000000", parameter(p0Queries.getLast(), "end_time"));
+    }
+
+    @Test void beijingMidnightStartsANewPendingDay() throws Exception {
+        Instant midnight = Instant.parse("2026-12-10T16:00:00Z");
+        try (WorkerService worker = worker()) {
+            configure(worker, false, true);
+            worker.hourlyPendingTick(midnight.minusSeconds(90));
+            worker.hourlyPendingTick(midnight);
+        }
+        assertEquals(1, p0Queries.size());
+        String query = p0Queries.getFirst();
+        assertEquals("2026-12-10T16:00:00.000000", parameter(query, "start_time"));
+        assertEquals("2026-12-10T16:00:00.000000", parameter(query, "end_time"));
+        assertEquals(1, messages.size());
+        assertTrue(text(0).contains("2026-12-11 00:00:00"));
     }
 
     @Test void enablingMidHourAndTogglingBetweenPendingRetriesDoNotTriggerCatchUp() throws Exception {
@@ -136,12 +157,15 @@ class WorkerHourlyPendingTest {
     @Test void pendingPreviewAndTrialSendAreIndependentOfAutomaticDeliveryAndErrorPreviews() throws Exception {
         try (WorkerService worker = worker()) {
             configure(worker, false, false);
+            includeMorePendingTypes = true;
             JsonNode empty = Json.MAPPER.createObjectNode();
             Instant before = Instant.now();
             var pending = worker.previewHourlyPending(empty);
             Instant after = Instant.now();
             var errors = worker.previewHourlyErrors(empty);
-            assertEquals(1L, pending.get("pendingCount"));
+            assertEquals(2L, pending.get("pendingCount"));
+            assertEquals(Map.of("generate_subtitle_render", 1L, "video_remove_watermark_bernini", 1L),
+                    pending.get("byTaskType"));
             OffsetDateTime asOf = OffsetDateTime.parse(pending.get("asOf").toString());
             assertEquals(ZoneOffset.ofHours(8), asOf.getOffset());
             assertFalse(asOf.toInstant().isBefore(before) || asOf.toInstant().isAfter(after));
@@ -162,7 +186,8 @@ class WorkerHourlyPendingTest {
             assertThrows(IllegalStateException.class, () -> worker.sendHourlyPendingTest(pendingTrial));
             assertEquals(1, messages.size());
             assertTrue(text(0).startsWith("<b>【小时 Pending · 试发】</b>"));
-            assertTrue(text(0).contains("Pending 总数: 1"));
+            assertTrue(text(0).contains("Pending 总数: 2"));
+            assertTrue(text(0).contains("video_remove_watermark_bernini: 1"));
             assertFalse(worker.configs.snapshot().hourlyPendingEnabled);
         }
         assertFalse(Files.exists(directory.resolve("hourly-pending-deliveries.json")));

@@ -40,13 +40,13 @@ class HourlyErrorReportTest {
         assertTrue(report.contains("【按 task_type】\ngenerate_subtitle_render: 7\nvideo_remove_watermark_bernini: 1"));
         String samples = sampleSection(report);
         assertEquals(5, sampleUuids(report).size());
-        assertTrue(samples.contains(UUID + " / " + SUBTITLE + " / 未提供名称 / ffprobe 处理音频/视频失败\n错误原文（脱敏）\nRuntimeError: ffprobe"));
+        assertTrue(samples.contains(UUID + " / " + SUBTITLE + " / 未提供名称 / ffprobe 处理音频/视频失败\n错误原文\nRuntimeError: ffprobe"));
         assertTrue(samples.contains("2 / " + SUBTITLE + " / 未提供名称 / HTTP 连接被拒绝"));
         assertTrue(samples.contains("4 / " + SUBTITLE + " / 未提供名称 / HTTP 连接超时"));
         assertTrue(samples.contains("6 / video_remove_watermark_bernini / 未提供名称 / 重试次数达上限"));
     }
 
-    @Test void preservesDiagnosticFramesWhileMaskingCredentialsLinksAndPayload(@TempDir Path directory) throws Exception {
+    @Test void preservesOriginalErrorTextAndDiagnosticFramesIncludingLinks(@TempDir Path directory) throws Exception {
         AppConfig config = new AppConfig();
         Path keyFile = Files.writeString(directory.resolve("p0-key.txt"), "private-file-api-key");
         config.p0ApiKeyFile = keyFile.toString();
@@ -54,22 +54,23 @@ class HourlyErrorReportTest {
         bot.token = "123:private-configured-bot-token";
         config.telegramBots.add(bot);
         ObjectNode row = row(UUID, SUBTITLE).put("prompt", "private-task-prompt");
-        row.putObject("error").put("message", """
+        String original = """
                 Traceback (most recent call last):
                   File "runner.py", line 12, in run
-                RuntimeError: ffprobe https://private-file.test/signed?sig=private-link-signature private-file-api-key 123:private-configured-bot-token
+                RuntimeError: ffprobe https://private-file.test/signed?sig=private-link-signature&expires=123 private-file-api-key 123:private-configured-bot-token
                 Authorization: Bearer private-bearer-token
                 Cookie: one=private-cookie-one; two=private-cookie-two
                 payload:
                 {
                   "input": "private-request-payload"
                 }
-                """).put("stack", "at app.Worker.run(Worker.java:42)").put("output", "private-task-output");
+                """;
+        row.putObject("error").put("message", original)
+                .put("stack", "at app.Worker.run(Worker.java:42)").put("output", "private-task-output");
 
         String report = build(config, List.of(row));
-        assertTrue(report.contains("Traceback (most recent call last):\n  File \"runner.py\", line 12, in run\nRuntimeError: ffprobe [链接已隐藏]"));
-        assertTrue(report.contains("at app.Worker.run(Worker.java:42)"));
-        assertFalse(report.contains("private-"), report);
+        assertTrue(report.endsWith("错误原文\n" + original + "\nat app.Worker.run(Worker.java:42)"));
+        assertFalse(report.contains("private-task-prompt") || report.contains("private-task-output"), report);
     }
 
     @Test void reportsZeroFailuresAndCountsRowsWithoutInventingSignatures() {
@@ -83,7 +84,7 @@ class HourlyErrorReportTest {
         assertTrue(report.contains("失败总数: 3 / 错误签名数: 1"));
         assertEquals(List.of("1", UUID), sampleUuids(report));
         assertTrue(report.contains(UUID + " / " + SUBTITLE + " / 未提供名称 / 未提供错误详情"));
-        assertTrue(report.contains("错误码：PROVIDER_ERROR\n错误原文（脱敏）\n未提供错误详情"));
+        assertTrue(report.contains("错误码：PROVIDER_ERROR\n错误原文\n未提供错误详情"));
         assertTrue(report.contains("用完整 UUID 在「单条查询」打开任务详情。"));
     }
 
@@ -95,23 +96,32 @@ class HourlyErrorReportTest {
 
         assertTrue(report.contains("失败总数: 2 / 错误签名数: 1"));
         assertTrue(report.contains("重试次数达上限: 1"));
-        assertTrue(report.contains("重试次数达上限\n错误码：FAILED\n错误详情：重试次数已达上限(50)\n错误原文（脱敏）\n" + original));
+        assertTrue(report.contains("重试次数达上限\n错误码：FAILED\n错误详情：重试次数已达上限(50)\n错误原文\n" + original));
         assertTrue(report.contains("status-only / " + SUBTITLE + " / 未提供名称 / 未提供错误详情\n"
-                + "错误码：FAILED\n错误原文（脱敏）\nP0 仅返回状态 FAILED"));
+                + "错误码：FAILED\n错误原文\nP0 仅返回状态 FAILED"));
     }
 
-    @Test void skipsStatusAliasesAndMasksSensitiveLeavesInJsonErrorOriginal() {
+    @Test void preservesJsonErrorOriginalAndDoesNotSplitSignaturesOnSignedUrls() {
         String original = "{\"message\":\"Connection refused\",\"input\":{\"text\":\"private-input-body\"},"
                 + "\"stack\":\"at app.Worker.run(Worker.java:42)\",\"apiKey\":\"private-key\"}";
         ObjectNode row = row(UUID, SUBTITLE).put("error_message", "FAILED").put("error", original);
         String report = build(new AppConfig(), List.of(row));
 
         assertTrue(report.contains("HTTP 连接被拒绝: 1"));
-        assertTrue(report.contains("\"message\":\"Connection refused\""));
-        assertTrue(report.contains("\"stack\":\"at app.Worker.run(Worker.java:42)\""));
-        assertTrue(report.contains("\"input\":\"[已隐藏]\""));
+        assertTrue(report.endsWith("错误原文\n" + original));
         assertFalse(report.contains("P0 仅返回状态"));
-        assertFalse(report.contains("private-"));
+
+        String firstUrl = "https://files.invalid/input.mp4?signature=first&a=b";
+        String secondUrl = "https://files.invalid/input.mp4?signature=second&a=b";
+        var signedFailures = List.<JsonNode>of(
+                row(UUID, SUBTITLE).put("error", "{\"message\":\"ffprobe failed for " + firstUrl + "\"}"),
+                row("second", SUBTITLE).put("error", "{\"message\":\"ffprobe failed for " + secondUrl + "\"}"));
+        HourlyErrorReport.Report signedReport = HourlyErrorReport.build(new AppConfig(), START, START.plusHours(1), signedFailures);
+        assertTrue(signedReport.text().contains("失败总数: 2 / 错误签名数: 1"));
+        assertTrue(signedReport.text().contains("错误详情：ffprobe failed for " + firstUrl));
+        assertTrue(signedReport.text().endsWith("错误原文\n{\"message\":\"ffprobe failed for " + firstUrl + "\"}"));
+        assertFalse(signedReport.metrics().toString().contains(firstUrl));
+        assertFalse(signedReport.metrics().toString().contains(secondUrl));
     }
 
     @Test void samplesHighCountCategoriesThenFillsFromTheMostFrequentRemainingSignatures() {
@@ -138,7 +148,7 @@ class HourlyErrorReportTest {
         String error = "RuntimeError: ffprobe exited 1:\n\n  " + "日志🧪".repeat(1_200)
                 + "\r\n  Final cause: Invalid data found when processing input\n";
         String report = build(new AppConfig(), List.of(row(UUID, SUBTITLE).put("error", error)));
-        assertTrue(report.endsWith("错误原文（脱敏）\n" + error));
+        assertTrue(report.endsWith("错误原文\n" + error));
     }
 
     @Test void rendersSourceTimestampsInBeijingTime() {

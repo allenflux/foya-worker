@@ -12,6 +12,7 @@ import java.nio.channels.UnresolvedAddressException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.util.*;
 import java.util.concurrent.*;
@@ -117,40 +118,93 @@ class TaskQueryServiceTest {
         assertThrows(java.io.IOException.class, () -> new TaskQueryService().failedTasks(config, start, start.plusHours(1)));
     }
 
-    @Test void currentPendingUsesTheUnboundedStatusZeroTotalFromOneSmallRequest() throws Exception {
+    @Test void currentPendingGroupsEveryPageFromBeijingMidnightThroughSnapshotTime() throws Exception {
         List<Map<String, String>> requests = new CopyOnWriteArrayList<>();
         serve(query -> {
             requests.add(query);
-            return "{\"data\":{\"pagination\":{\"totalCount\":1732885,\"hasMore\":true},\"tasks\":["
-                    + "{\"uuid\":\"old-task\",\"status\":0,\"created_at\":\"2025-01-01T00:00:00\"}]}}";
+            return "1".equals(query.get("page")) ? """
+                    {"data":{"pagination":{"totalCount":4,"hasMore":true},"tasks":[
+                      {"uuid":"latest","status":0,"task_type":"render","workflow_name":"Not the group key","created_at":"2026-12-10T18:15:30.123456"},
+                      {"uuid":"nested","task_status":0,"task":{"task_type":"render"},"created_at":"2026-12-10T18:00:00"}
+                    ]}}
+                    """ : """
+                    {"data":{"pagination":{"totalCount":4,"hasMore":false},"tasks":[
+                      {"uuid":"redact","status":0,"taskType":"workflow-test-p0-key","created_at":"2026-12-10T17:00:00"},
+                      {"uuid":"first","status":0,"task_type":"   ","created_at":"2026-12-10T16:00:00"}
+                    ]}}
+                    """;
         });
-        assertEquals(1732885L, new TaskQueryService().pendingTaskCount(config));
-        assertEquals(List.of(Map.of("status", "0", "page", "1", "page_size", "1")), requests);
+        config.timezone = "UTC";
+        config.p0ApiKey = "test-p0-key";
+        Instant asOf = Instant.parse("2026-12-10T18:15:30.123456789Z");
+        assertEquals(Map.of("render", 2L, "workflow-[已隐藏]", 1L, "", 1L), new TaskQueryService().pendingTaskTypes(config, asOf));
+        assertEquals(List.of(
+                Map.of("status", "0", "page", "1", "page_size", "1000", "start_time", "2026-12-10T16:00:00.000000", "end_time", "2026-12-10T18:15:30.123456"),
+                Map.of("status", "0", "page", "2", "page_size", "2", "start_time", "2026-12-10T16:00:00.000000", "end_time", "2026-12-10T18:15:30.123456")), requests);
     }
 
-    @Test void currentPendingRejectsUnverifiableScopeOrCount() throws Exception {
+    @Test void currentPendingCanQueryTheExactBeijingDayBoundary() throws Exception {
+        serve(query -> {
+            assertEquals("0", query.get("status"));
+            assertEquals("2026-12-11T00:00:00.000000", query.get("start_time"));
+            assertEquals(query.get("start_time"), query.get("end_time"));
+            return "{\"total_count\":1,\"tasks\":[{\"status\":0,\"task_type\":\"render\",\"created_at\":\"2026-12-11T00:00:00\"}]}";
+        });
+        assertEquals(Map.of("render", 1L), new TaskQueryService().pendingTaskTypes(config, Instant.parse("2026-12-10T16:00:00Z")));
+    }
+
+    @Test void currentPendingRoundsTheUpperBoundDownToTheConfiguredPrecision() throws Exception {
+        Instant midnight = Instant.parse("2026-12-10T16:00:00Z");
+        Instant asOf = midnight.plusSeconds(10).plusNanos(123456789);
+        List<Map<String, String>> requests = new CopyOnWriteArrayList<>();
+        serve(query -> {
+            requests.add(query);
+            return "{\"total\":0,\"tasks\":[]}";
+        });
+        var client = new TaskQueryService();
+        config.p0TimeFormat = "unix_seconds";
+        assertTrue(client.pendingTaskTypes(config, asOf).isEmpty());
+        config.p0TimeFormat = "unix_millis";
+        assertTrue(client.pendingTaskTypes(config, asOf).isEmpty());
+        assertEquals(List.of(Long.toString(midnight.getEpochSecond()), Long.toString(midnight.toEpochMilli())),
+                requests.stream().map(q -> q.get("start_time")).toList());
+        assertEquals(List.of(Long.toString(asOf.getEpochSecond()), Long.toString(asOf.toEpochMilli())),
+                requests.stream().map(q -> q.get("end_time")).toList());
+    }
+
+    @Test void currentPendingRejectsOutOfScopeRowsAndUnconfirmedTotals() throws Exception {
         var response = new java.util.concurrent.atomic.AtomicReference<String>();
         serve(query -> response.get());
         var client = new TaskQueryService();
+        Instant asOf = Instant.parse("2026-11-04T02:30:00.123456789Z");
         for (String invalid : List.of(
-                "{\"total_count\":1,\"tasks\":[{\"taskStatus\":1}]}",
-                "{\"total_count\":1,\"tasks\":[{\"status\":0,\"task_status\":1}]}",
+                "{\"total_count\":1,\"tasks\":[{\"taskStatus\":1,\"created_at\":\"2026-11-04T10:00:00\"}]}",
+                "{\"total_count\":1,\"tasks\":[{\"status\":0,\"task_status\":1,\"created_at\":\"2026-11-04T10:00:00\"}]}",
+                "{\"total_count\":1,\"tasks\":[{\"status\":0,\"created_at\":\"2026-11-03T23:59:59.999999\"}]}",
+                "{\"total_count\":1,\"tasks\":[{\"status\":0,\"created_at\":\"2026-11-04T10:30:00.123457\"}]}",
                 "{\"total_count\":1,\"tasks\":[{}]}",
                 "{\"total_count\":0,\"tasks\":[{\"status\":0}]}",
                 "{\"total_count\":4,\"tasks\":[]}",
                 "{\"total_count\":4,\"has_more\":false,\"tasks\":[{\"status\":0}]}",
-                "{\"total_count\":4,\"tasks\":[{\"status\":0},{\"status\":0}]}",
-                "{\"has_more\":true,\"tasks\":[{\"status\":0}]}",
+                "{\"has_more\":true,\"tasks\":[]}",
                 "{\"tasks\":[]}")) {
             response.set(invalid);
-            assertThrows(java.io.IOException.class, () -> client.pendingTaskCount(config), invalid);
+            assertThrows(java.io.IOException.class, () -> client.pendingTaskTypes(config, asOf), invalid);
         }
         response.set("{\"total_count\":0,\"tasks\":[]}");
-        assertEquals(0, client.pendingTaskCount(config));
+        assertTrue(client.pendingTaskTypes(config, asOf).isEmpty());
         response.set("{\"has_more\":false,\"tasks\":[]}");
-        assertEquals(0, client.pendingTaskCount(config));
-        response.set("{\"has_more\":false,\"tasks\":[{\"task_status\":0}]}");
-        assertEquals(1, client.pendingTaskCount(config));
+        assertTrue(client.pendingTaskTypes(config, asOf).isEmpty());
+        response.set("{\"has_more\":false,\"tasks\":[{\"task_status\":0,\"created_at\":\"2026-11-04T10:00:00\"}]}");
+        assertEquals(Map.of("", 1L), client.pendingTaskTypes(config, asOf));
+    }
+
+    @Test void currentPendingRejectsDuplicateUuidsAcrossPagesInsteadOfReportingMiscounts() throws Exception {
+        serve(query -> "1".equals(query.get("page"))
+                ? "{\"total\":2,\"tasks\":[{\"uuid\":\"same\",\"status\":0,\"task_type\":\"render\",\"created_at\":\"2026-11-04T10:00:00\"}]}"
+                : "{\"total\":2,\"tasks\":[{\"uuid\":\"same\",\"status\":0,\"task_type\":\"video\",\"created_at\":\"2026-11-04T10:00:00\"}]}");
+        var client = new TaskQueryService();
+        assertThrows(java.io.IOException.class, () -> client.pendingTaskTypes(config, Instant.parse("2026-11-04T03:00:00Z")));
     }
 
     @Test void transportDiagnosticsIdentifyObservedStagesWithoutExposingProviderDetails() {

@@ -25,11 +25,12 @@ public final class TelegramClient {
     private static final int MAX_TEXT_LENGTH = 4096;
     private static final Set<String> HOURLY_HEADINGS = Set.of(
             "【小时错误监控 · 试发】", "AIAPI 数据异常监控｜最近 1 小时", "【按错误类型】", "【按 task_type】",
-            "【按 Workflow name】", "【网络错误排查】", "【错误样本】", "错误原文（脱敏）", "【AI 排查建议】",
+            "【按 Workflow name】", "【网络错误排查】", "【错误样本】", HourlyErrorReport.ORIGINAL_HEADING, "【AI 排查建议】",
             HourlyPendingReport.TRIAL_HEADING, HourlyPendingReport.TITLE);
     private static final Pattern HOURLY_TOTALS = Pattern.compile("失败总数: [0-9]+ / 错误签名数: [0-9]+|"
             + Pattern.quote(HourlyPendingReport.TOTAL_LABEL) + "[0-9]+");
     private static final Pattern SAMPLE_UUID = Pattern.compile("(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?= / )");
+    private static final Pattern HTTP_LINK = Pattern.compile("(?i)https?://[^\\s\"'<>]+");
     private final URI base;
     private final HttpClient client;
     private final Duration requestTimeout;
@@ -132,6 +133,7 @@ public final class TelegramClient {
             if (Character.isHighSurrogate(text.charAt(limit - 1)) && Character.isLowSurrogate(text.charAt(limit))) limit--;
             int newline = text.lastIndexOf('\n', limit - 1);
             boolean splitAtNewline = newline > position;
+            if (retainLineBreak && !splitAtNewline) limit = avoidLinkSplit(text, position, limit);
             int nextPosition = splitAtNewline ? newline + 1 : limit;
             int cut = splitAtNewline && !retainLineBreak ? newline : nextPosition;
             parts.add(text.substring(position, cut));
@@ -139,6 +141,17 @@ public final class TelegramClient {
         }
         if (position < text.length()) parts.add(text.substring(position));
         return List.copyOf(parts);
+    }
+
+    private static int avoidLinkSplit(String text, int position, int limit) {
+        int regionEnd = limit + Math.min(MAX_TEXT_LENGTH, text.length() - limit);
+        var links = HTTP_LINK.matcher(text).region(position, regionEnd);
+        while (links.find() && links.start() < limit) {
+            if (links.start() > position && links.end() > limit && links.end() - links.start() <= MAX_TEXT_LENGTH) {
+                return links.start();
+            }
+        }
+        return limit;
     }
 
     private static String hourlyHtml(String part) {

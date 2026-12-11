@@ -318,7 +318,7 @@ public final class P0Client {
         return "";
     }
 
-    private static String workflow(JsonNode row) {
+    static String workflow(JsonNode row) {
         String type = firstText(row, "task_type", "taskType");
         if (type != null) return type;
         JsonNode task = row.path("task");

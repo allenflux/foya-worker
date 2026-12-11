@@ -92,7 +92,7 @@ public final class WorkerService implements AutoCloseable {
     }
     private record HourlyDeliveries(long windowEnd, Map<String,String> recipients) {}
     private record HourlyPreview(Instant expiresAt, String text, Set<String> attemptedTargets) {}
-    private record HourlyReportContent(String text, long count, Instant asOf) {}
+    private record HourlyReportContent(String text, long count, Map<String, Long> byTaskType) {}
     private static final int MAX_HOURLY_PREVIEWS = 20;
     private static final Duration HOURLY_PREVIEW_TTL = Duration.ofMinutes(10);
     private final String hourlyTargetSalt = UUID.randomUUID().toString();
@@ -325,8 +325,9 @@ public final class WorkerService implements AutoCloseable {
             throw new IllegalStateException("正在生成" + monitor.kind.summaryName + "预览，请稍后再试。");
         try {
             AppConfig config = configs.snapshot();
-            ZonedDateTime end = hourlyWindowEnd(Instant.now());
-            HourlyReportContent report = loadHourlyReport(monitor.kind, config, end, includeAi);
+            Instant asOf = Instant.now();
+            ZonedDateTime end = hourlyWindowEnd(asOf);
+            HourlyReportContent report = loadHourlyReport(monitor.kind, config, end, asOf, includeAi);
             String id = UUID.randomUUID().toString();
             Instant now = Instant.now();
             synchronized (monitor.previews) {
@@ -337,7 +338,8 @@ public final class WorkerService implements AutoCloseable {
             }
             if (monitor.kind == HourlyKind.PENDING) {
                 return Map.of("id", id, "text", report.text(), monitor.kind.countField, report.count(),
-                        "asOf", report.asOf().atZone(HourlyErrorReport.SHANGHAI).toOffsetDateTime().toString());
+                        "asOf", asOf.atZone(HourlyErrorReport.SHANGHAI).toOffsetDateTime().toString(),
+                        "byTaskType", report.byTaskType());
             }
             return Map.of("id", id, "text", report.text(), monitor.kind.countField, report.count(),
                     "windowStart", end.minusHours(1).toOffsetDateTime().toString(), "windowEnd", end.toOffsetDateTime().toString());
@@ -396,16 +398,15 @@ public final class WorkerService implements AutoCloseable {
     private static Instant nextHourlyBoundaryAfter(Instant now) {
         return hourlyWindowEnd(now).plusHours(1).toInstant();
     }
-    private HourlyReportContent loadHourlyReport(HourlyKind kind, AppConfig config, ZonedDateTime end, boolean includeAi) throws Exception {
+    private HourlyReportContent loadHourlyReport(HourlyKind kind, AppConfig config, ZonedDateTime end,
+                                                 Instant asOf, boolean includeAi) throws Exception {
         if (kind == HourlyKind.PENDING) {
-            long count = hourlyTasks.pendingTaskCount(config);
-            Instant asOf = Instant.now();
-            var report = HourlyPendingReport.build(asOf, count);
-            return new HourlyReportContent(report.text(), report.pendingCount(), asOf);
+            var report = HourlyPendingReport.build(asOf, hourlyTasks.pendingTaskTypes(config, asOf));
+            return new HourlyReportContent(report.text(), report.pendingCount(), report.byTaskType());
         }
         ZonedDateTime start = end.minusHours(1);
         var report = HourlyErrorReport.build(config, start, end, hourlyTasks.failedTasks(config, start, end));
-        return new HourlyReportContent(includeAi ? hourlyReportText(config, report) : report.text(), report.failureCount(), Instant.now());
+        return new HourlyReportContent(includeAi ? hourlyReportText(config, report) : report.text(), report.failureCount(), Map.of());
     }
     void hourlyErrorTick(Instant now) {
         hourlyErrors.tick(now);
@@ -481,7 +482,7 @@ public final class WorkerService implements AutoCloseable {
                 window.attempts++;
                 String text;
                 try {
-                    text = loadHourlyReport(kind, window.sourceConfig, window.end, true).text();
+                    text = loadHourlyReport(kind, window.sourceConfig, window.end, now, true).text();
                 } catch (InterruptedException e) {
                     activeWindow = null;
                     Thread.currentThread().interrupt();
@@ -495,7 +496,7 @@ public final class WorkerService implements AutoCloseable {
                     }
                     String safeReason = redactSecrets(reason);
                     text = kind == HourlyKind.ERROR ? HourlyErrorReport.unavailable(window.end.minusHours(1), window.end, safeReason)
-                            : HourlyPendingReport.unavailable(Instant.now(), safeReason);
+                            : HourlyPendingReport.unavailable(now, safeReason);
                 }
                 activeWindow = null;
                 AppConfig deliveryConfig = configs.snapshot();

@@ -21,6 +21,7 @@ import java.net.http.HttpTimeoutException;
 import java.nio.channels.UnresolvedAddressException;
 import java.nio.charset.StandardCharsets;
 import java.time.*;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.regex.Pattern;
@@ -93,6 +94,7 @@ public final class TaskQueryService {
         Long expectedCount;
         boolean complete;
         boolean truncated;
+        boolean hasPaginationMetadata;
         String error;
 
         synchronized List<JsonNode> rows() { return List.copyOf(rows); }
@@ -351,29 +353,35 @@ public final class TaskQueryService {
         return result.rows();
     }
 
-    /** Reads the complete count of currently pending tasks across all creation times. */
-    long pendingTaskCount(AppConfig config) throws Exception {
-        long deadline = System.nanoTime() + budget.toNanos();
+    /** Counts currently pending tasks created today in Beijing, through the snapshot time. */
+    Map<String, Long> pendingTaskTypes(AppConfig config, Instant asOf) throws Exception {
+        ZoneId sourceZone = ZoneId.of(config.timezone);
+        ZoneId beijing = HourlyErrorReport.SHANGHAI;
+        ZonedDateTime start = asOf.atZone(beijing).toLocalDate().atStartOfDay(beijing);
+        ChronoUnit precision = switch (config.p0TimeFormat) {
+            case "unix_seconds" -> ChronoUnit.SECONDS;
+            case "unix_millis" -> ChronoUnit.MILLIS;
+            default -> ChronoUnit.MICROS;
+        };
+        Window window = new Window(start.withZoneSameInstant(sourceZone), asOf.truncatedTo(precision).atZone(sourceZone), Map.of());
         String key = P0Client.resolveApiKey(config);
-        Page first = decode(requestPageResponse(config, key, "status=0&page=1&page_size=1", deadline), 1);
-        if (first.rows().size() > first.pageSize()) throw new IOException("P0 Pending 返回的记录数超出分页大小。");
-        for (JsonNode row : first.rows()) {
+        List<String> secretValues = secrets(config, key);
+        DiagnosticSample result = new DiagnosticSample();
+        sampleStatus(config, key, window, 0, rangeDeadline(window), result, Integer.MAX_VALUE, 1000);
+        if (!result.complete || (result.rows.isEmpty() && !result.hasPaginationMetadata))
+            throw new IOException("P0 Pending 分页未能确认已完整读取。");
+        Map<String, Long> counts = new HashMap<>();
+        for (JsonNode row : result.rows) {
+            if (createdTime(row).isBlank()) throw new IOException("P0 Pending 任务缺少创建时间，无法校验统计范围。");
             if (text(row, "status", "task_status", "taskStatus").isEmpty())
                 throw new IOException("P0 Pending 返回的任务缺少状态，无法核实统计范围。");
             for (String name : List.of("status", "task_status", "taskStatus")) {
                 if (row.hasNonNull(name) && !"0".equals(row.path(name).asText()))
                     throw new IOException("P0 Pending 返回的任务状态与筛选条件不一致。");
             }
+            counts.merge(redact(P0Client.workflow(row).strip(), secretValues), 1L, Long::sum);
         }
-        Long total = first.total();
-        if (total != null) {
-            if (first.rows().isEmpty() && total > 0
-                    || first.hasMore() != null && first.hasMore() != (first.rows().size() < total))
-                throw new IOException("P0 Pending 返回的分页总数与记录不一致。");
-            return total;
-        }
-        if (Boolean.FALSE.equals(first.hasMore())) return first.rows().size();
-        throw new IOException("P0 未提供 Pending 总数，且当前页无法核实全部任务。");
+        return Map.copyOf(counts);
     }
 
     /** Bounded drill-down of non-success tasks; source rows are never returned by this endpoint. */
@@ -447,6 +455,7 @@ public final class TaskQueryService {
                 throw new IOException("P0 返回的分页大小不一致。");
             synchronized (sample) {
                 if (sample.error != null) return; // A deadline decision cannot be reversed by a late page.
+                if (result.total() != null || result.hasMore() != null) sample.hasPaginationMetadata = true;
                 if (result.total() != null) {
                     if (sample.expectedCount != null && !sample.expectedCount.equals(result.total()))
                         throw new IOException("诊断分页总数发生变化。");
@@ -524,7 +533,11 @@ public final class TaskQueryService {
                 + "&end_time=" + encode(P0Client.format(window.end(), config.p0TimeFormat))
                 + "&page=" + page + "&page_size=" + size + (status == null ? "" : "&status=" + status);
         for (var filter : window.filters().entrySet()) query += "&" + filter.getKey() + "=" + encode(filter.getValue());
-        JsonNode root = requestPageResponse(config, key, query, deadline);
+        URI uri = URI.create(config.p0Endpoint + "?" + query);
+        HttpResponse<String> response = get(uri, key, deadline, true);
+        int code = response.statusCode();
+        if (code < 200 || code >= 300) throw new IOException("P0 查询失败：HTTP " + code + "，请检查数据源配置或稍后重试。");
+        JsonNode root = readResponse(response);
         Page decoded = decode(root, size);
         JsonNode data = root.hasNonNull("data") ? root.path("data") : root;
         if (page == 1 && !data.hasNonNull("page_size") && !root.hasNonNull("page_size")
@@ -550,14 +563,6 @@ public final class TaskQueryService {
             }
         }
         return decoded;
-    }
-
-    private JsonNode requestPageResponse(AppConfig config, String key, String query, long deadline) throws Exception {
-        URI uri = URI.create(config.p0Endpoint + "?" + query);
-        HttpResponse<String> response = get(uri, key, deadline, true);
-        int code = response.statusCode();
-        if (code < 200 || code >= 300) throw new IOException("P0 查询失败：HTTP " + code + "，请检查数据源配置或稍后重试。");
-        return readResponse(response);
     }
 
     private static String createdTime(JsonNode row) {

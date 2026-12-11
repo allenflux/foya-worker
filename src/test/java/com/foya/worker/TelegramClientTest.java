@@ -9,8 +9,11 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -83,7 +86,7 @@ class TelegramClientTest {
         });
         String uuid = "b9432bc5-a989-4f03-8623-9d7b8252c262";
         String text = "【小时错误监控 · 试发】\n\nAIAPI 数据异常监控｜最近 1 小时\n\n"
-                + "失败总数: 1 / 错误签名数: 1\n\n【错误样本】\n" + uuid + " / 异常任务\n错误原文（脱敏）\n"
+                + "失败总数: 1 / 错误签名数: 1\n\n【错误样本】\n" + uuid + " / 异常任务\n错误原文\n"
                 + "  <a href=\"https://invalid.example\">stack frame</a> & get <node>\n&lt;literal&gt;";
 
         assertEquals(1, client.sendHourlyReport(config(), text).get("count"));
@@ -94,7 +97,7 @@ class TelegramClientTest {
         assertTrue(html.contains("<b>AIAPI 数据异常监控｜最近 1 小时</b>"));
         assertTrue(html.contains("<b>失败总数: 1 / 错误签名数: 1</b>"));
         assertTrue(html.contains("<b>【错误样本】</b>\n<code>" + uuid + "</code> / 异常任务"));
-        assertTrue(html.contains("<b>错误原文（脱敏）</b>\n  &lt;a href="));
+        assertTrue(html.contains("<b>错误原文</b>\n  &lt;a href="));
         assertFalse(html.contains("<a href="));
         assertEquals(text, visibleText(html));
     }
@@ -108,7 +111,7 @@ class TelegramClientTest {
             parts.add(body.path("text").asText());
             reply(exchange, 200, "{\"ok\":true,\"result\":{\"message_id\":80}}");
         });
-        String text = "【错误样本】\n错误原文（脱敏）\n\n" + "😀" + "<&😀>".repeat(1300) + "\n\n末行";
+        String text = "【错误样本】\n错误原文\n\n" + "😀" + "<&😀>".repeat(1300) + "\n\n末行";
 
         assertTrue((Integer) client.sendHourlyReport(config(), text).get("count") > 1);
         List<String> visible = parts.stream().map(TelegramClientTest::visibleText).toList();
@@ -121,19 +124,44 @@ class TelegramClientTest {
     }
 
     @Test
-    void hourlyPendingReportAlsoStylesTheTrialHeadingAndTotal() throws Exception {
+    void hourlyReportKeepsAnOriginalUrlInOneMessageWhenItFits() throws Exception {
+        List<String> parts = new ArrayList<>();
+        TelegramClient client = start(exchange -> {
+            var body = Json.MAPPER.readTree(exchange.getRequestBody());
+            assertTrue(body.path("disable_web_page_preview").asBoolean());
+            parts.add(body.path("text").asText());
+            reply(exchange, 200, "{\"ok\":true,\"result\":{\"message_id\":80}}");
+        });
+        String url = "https://files.invalid/file.mp4?signature=test&expires=123";
+        String text = "错误原文\n" + "x".repeat(4080) + " " + url + " stack";
+
+        client.sendHourlyReport(config(), text);
+
+        assertTrue(parts.stream().anyMatch(part -> part.contains(url.replace("&", "&amp;"))));
+        assertEquals(text, parts.stream().map(TelegramClientTest::visibleText).collect(java.util.stream.Collectors.joining()));
+    }
+
+    @Test
+    void hourlyPendingReportStylesTheHeadingsAndTotalAndKeepsEveryTypeAcrossParts() throws Exception {
         List<JsonNode> bodies = new ArrayList<>();
         TelegramClient client = start(exchange -> {
             bodies.add(Json.MAPPER.readTree(exchange.getRequestBody()));
             reply(exchange, 200, "{\"ok\":true,\"result\":{\"message_id\":81}}");
         });
-        String text = "【小时 Pending · 试发】\n\nAIAPI 当前 Pending 任务统计\nPending 总数: 1";
-        client.sendHourlyReport(config(), text);
+        Map<String, Long> counts = new HashMap<>();
+        for (int i = 0; i < 130; i++) counts.put("generate_subtitle_render_" + i, 1L);
+        counts.put("<&render>", 2L);
+        var report = HourlyPendingReport.build(Instant.parse("2026-12-09T16:03:27Z"), counts);
+        String text = "【小时 Pending · 试发】\n\n" + report.text();
+        assertTrue((Integer) client.sendHourlyReport(config(), text).get("count") > 1);
         String html = bodies.getFirst().path("text").asText();
         assertTrue(html.contains("<b>【小时 Pending · 试发】</b>"));
         assertTrue(html.contains("<b>AIAPI 当前 Pending 任务统计</b>"));
-        assertTrue(html.contains("<b>Pending 总数: 1</b>"));
-        assertEquals(text, visibleText(html));
+        assertTrue(html.contains("<b>Pending 总数: 132</b>"));
+        assertTrue(html.contains("<b>【按 task_type】</b>\n&lt;&amp;render&gt;: 2"));
+        List<String> visible = bodies.stream().map(body -> visibleText(body.path("text").asText())).toList();
+        assertTrue(visible.stream().allMatch(part -> part.length() <= 4096));
+        assertEquals(text, String.join("", visible));
     }
 
     private static String visibleText(String html) {
