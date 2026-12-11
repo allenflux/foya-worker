@@ -131,11 +131,12 @@ class LlmClientTest {
     }
 
     @Test
-    void hourlyBriefSendsOnlyBoundedCountsAndAsksForEvidenceBasedNetworkChecks() throws Exception {
+    void hourlyBriefSendsOnlyBoundedCountsAndAsksForOneComparison() throws Exception {
         List<JsonNode> requests = new CopyOnWriteArrayList<>();
+        String suggestion = "在同一执行节点对照读取失败资源与同渠道成功资源。若只有失败资源读不到，先核对资源地址和访问权限。";
         AppConfig config = start(exchange -> {
             requests.add(Json.MAPPER.readTree(exchange.getRequestBody()));
-            reply(exchange, 200, completion("【可能原因与核查】核对监听端口和代理路由。"));
+            reply(exchange, 200, completion(suggestion));
         });
         String uuid = "f68af5b2-b012-4319-97a0-3ef9d0b86009";
         Map<String, Object> evidence = hourlyEvidence();
@@ -148,11 +149,15 @@ class LlmClientTest {
         evidence.put("errorTypesByTaskType", List.of(Map.of("name", "HTTP 连接被拒绝", "taskType", "generate_subtitle_render", "count", 2,
                 "uuid", uuid, "message", "RAW_CROSS_TAB_NO_LLM")));
 
-        assertEquals("success", new LlmClient().summarizeHourlyErrors(config, evidence).status());
+        var result = new LlmClient().summarizeHourlyErrors(config, evidence);
+        assertEquals("success", result.status());
+        assertEquals(suggestion, result.text());
         JsonNode messages = requests.getFirst().path("messages");
         String system = messages.path(0).path("content").asText();
-        assertTrue(system.contains("TCP 建连"));
-        assertTrue(system.contains("有待核实"));
+        assertTrue(system.contains("一两句中文"));
+        assertTrue(system.contains("不写标题、列表、统计数字或工作流排名"));
+        assertTrue(system.contains("待验证假设"));
+        assertTrue(system.contains("同渠道成功资源"));
         String user = messages.path(1).path("content").asText();
         for (String privateValue : List.of(uuid, API_KEY, "RAW_ERROR_NO_LLM", "RAW_EXAMPLE_NO_LLM", "RAW_CROSS_TAB_NO_LLM"))
             assertFalse(user.contains(privateValue));
@@ -163,6 +168,28 @@ class LlmClientTest {
         assertEquals(20, counts.path("taskTypes").size());
         assertEquals("字幕生成【多语】工作流", counts.path("workflowNames").get(0).path("name").asText());
         assertEquals("generate_subtitle_render", counts.path("errorTypesByTaskType").get(0).path("taskType").asText());
+    }
+
+    @Test
+    void hourlyBriefKeepsAtMostTwoWholeSentencesAndRejectsAnOverlongFirstSentence() throws Exception {
+        String first = "用同一执行节点对照访问两份资源。";
+        String second = "优先检查复现失败的资源。";
+        AtomicInteger attempts = new AtomicInteger();
+        AppConfig config = start(exchange -> {
+            String answer = attempts.incrementAndGet() == 1
+                    ? first + "\n" + second + "\n" + "多余内容。".repeat(40)
+                    : "🧪".repeat(100) + "。";
+            reply(exchange, 200, completion(answer));
+        });
+        LlmClient llm = new LlmClient();
+
+        var compact = llm.summarizeHourlyErrors(config, hourlyEvidence());
+        assertEquals("success", compact.status());
+        assertEquals(first + " " + second, compact.text());
+
+        var overlong = llm.summarizeHourlyErrors(config, hourlyEvidence());
+        assertEquals("failed", overlong.status());
+        assertEquals("", overlong.text());
     }
 
     @Test
