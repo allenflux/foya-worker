@@ -11,13 +11,23 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.StreamSupport;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -34,6 +44,8 @@ class WorkerHourlyErrorTest {
     private volatile boolean p0Unavailable;
     private volatile boolean rejectFirstChat;
     private volatile boolean aiUnavailable;
+    private volatile boolean sampleAnyHour;
+    private final HttpClient client = HttpClient.newHttpClient();
     private final List<String> p0Queries = new CopyOnWriteArrayList<>();
     private final List<JsonNode> telegramMessages = new CopyOnWriteArrayList<>();
     private final List<JsonNode> aiRequests = new CopyOnWriteArrayList<>();
@@ -46,8 +58,12 @@ class WorkerHourlyErrorTest {
             if (p0Unavailable) {
                 reply(exchange, 400, Map.of("error", "RAW_P0_RESPONSE"));
             } else {
-                List<Map<String, Object>> tasks = query.contains("start_time=2026-12-09T20:00:00.000000")
-                        ? List.of(Map.of("uuid", UUID, "status", -1, "created_at", "2026-12-09T20:59:59.999999Z",
+                String start = Arrays.stream(query.split("&")).filter(param -> param.startsWith("start_time="))
+                        .map(param -> param.substring("start_time=".length())).findFirst().orElseThrow();
+                String createdAt = sampleAnyHour ? LocalDateTime.parse(start).plusMinutes(15).toInstant(ZoneOffset.UTC).toString()
+                        : "2026-12-09T20:59:59.999999Z";
+                List<Map<String, Object>> tasks = sampleAnyHour || start.equals("2026-12-09T20:00:00.000000")
+                        ? List.of(Map.of("uuid", UUID, "status", -1, "created_at", createdAt,
                                "task_type", "generate_subtitle_render", "workflow_name", "字幕渲染", "error", RAW_ERROR))
                         : List.of();
                 reply(exchange, 200, Map.of("data", Map.of("list", tasks, "total", tasks.size())));
@@ -154,6 +170,108 @@ class WorkerHourlyErrorTest {
         String message = message(0);
         assertTrue(message.contains(UUID), message);
         assertFalse(message.contains("AI 排查建议") || message.contains("RAW_AI_RESPONSE"), message);
+    }
+
+    @Test void adminPreviewShowsLastCompletedShanghaiHourWithoutRequiringScheduledDelivery() throws Exception {
+        sampleAnyHour = true;
+        try (WorkerService worker = worker(); WebServer web = new WebServer(worker, "127.0.0.1", 0)) {
+            configure(worker, false, true, true);
+            web.start();
+            Instant before = Instant.now();
+            JsonNode preview = json(send(adminPost(web, "/preview", Map.of("includeAi", false))), 200);
+            Instant after = Instant.now();
+
+            OffsetDateTime start = OffsetDateTime.parse(preview.path("windowStart").asText());
+            OffsetDateTime end = OffsetDateTime.parse(preview.path("windowEnd").asText());
+            assertEquals(ZoneOffset.ofHours(8), end.getOffset());
+            assertEquals(end.minusHours(1), start);
+            assertFalse(end.toInstant().isBefore(before.truncatedTo(ChronoUnit.HOURS)));
+            assertFalse(end.toInstant().isAfter(after.truncatedTo(ChronoUnit.HOURS)));
+            assertEquals(end.truncatedTo(ChronoUnit.HOURS), end);
+            assertEquals(1, preview.path("failureCount").asInt());
+            assertFalse(preview.path("id").asText().isBlank());
+            String text = preview.path("text").asText();
+            assertTrue(text.contains(UUID) && text.contains("字幕渲染") && text.contains("generate_subtitle_render"), text);
+            assertTrue(aiRequests.isEmpty());
+
+            JsonNode enriched = json(send(adminPost(web, "/preview", Map.of("includeAi", true))), 200);
+            assertTrue(enriched.path("text").asText().contains("先核对字幕渲染服务的监听端口"));
+            assertFalse(aiRequests.getFirst().toString().contains(UUID));
+            assertFalse(worker.configs.snapshot().hourlyErrorEnabled);
+        }
+        assertTrue(telegramMessages.isEmpty());
+        assertFalse(Files.exists(directory.resolve("hourly-error-deliveries.json")));
+    }
+
+    @Test void protectedTestDeliveryUsesExactPreviewAndOneCurrentTargetWithoutChangingSchedule() throws Exception {
+        sampleAnyHour = true;
+        try (WorkerService worker = worker(); WebServer web = new WebServer(worker, "127.0.0.1", 0)) {
+            configure(worker, false, false, true);
+            web.start();
+            JsonNode targets = json(send(request(web, "/targets").GET()), 200).path("targets");
+            assertEquals(2, targets.size());
+            assertFalse(targets.toString().contains(TOKEN));
+            assertFalse(targets.toString().contains(SECOND_TOKEN));
+            JsonNode target = StreamSupport.stream(targets.spliterator(), false)
+                    .filter(row -> row.path("chatId").asText().equals("-100222")).findFirst().orElseThrow();
+            assertEquals("17", target.path("threadId").asText());
+            String targetId = target.path("id").asText();
+            assertTrue(targetId.matches("[a-f0-9]{64}"));
+
+            JsonNode preview = json(send(adminPost(web, "/preview", Map.of("includeAi", false))), 200);
+            Map<String, Object> payload = Map.of("previewId", preview.path("id").asText(), "targetId", targetId);
+            assertEquals(403, send(post(web, "/send", payload)).statusCode());
+            assertEquals(403, send(adminPost(web, "/send", payload).header("Origin", "https://other.example")).statusCode());
+            assertEquals(409, send(adminPost(web, "/send", Map.of("previewId", java.util.UUID.randomUUID().toString(),
+                    "targetId", targetId))).statusCode());
+            assertEquals(400, send(adminPost(web, "/send", Map.of("previewId", preview.path("id").asText(),
+                    "targetId", targetId, "text", "ARBITRARY_MESSAGE"))).statusCode());
+            configure(worker, false, false, false);
+            assertEquals(409, send(adminPost(web, "/send", payload)).statusCode());
+            assertTrue(telegramMessages.isEmpty());
+
+            configure(worker, false, false, true);
+            var first = client.sendAsync(adminPost(web, "/send", payload).build(), HttpResponse.BodyHandlers.ofString());
+            var second = client.sendAsync(adminPost(web, "/send", payload).build(), HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> firstResult = first.get();
+            HttpResponse<String> secondResult = second.get();
+            assertEquals(200, Math.min(firstResult.statusCode(), secondResult.statusCode()));
+            assertEquals(409, Math.max(firstResult.statusCode(), secondResult.statusCode()));
+            JsonNode success = json(firstResult.statusCode() == 200 ? firstResult : secondResult, 200);
+            assertEquals(1, success.path("count").asInt());
+            assertFalse(success.path("message").asText().isBlank());
+            assertEquals("【小时错误监控 · 试发】\n\n" + preview.path("text").asText(), message(0));
+            assertFalse(worker.configs.snapshot().hourlyErrorEnabled);
+        }
+        assertEquals(1, p0Queries.size());
+        assertEquals(1, telegramMessages.size());
+        assertEquals("-100222", telegramMessages.getFirst().path("chat_id").asText());
+        assertEquals(17, telegramMessages.getFirst().path("message_thread_id").asInt());
+        assertFalse(Files.exists(directory.resolve("hourly-error-deliveries.json")));
+        assertFalse(Files.exists(directory.resolve("deliveries.json")));
+    }
+
+    private static HttpRequest.Builder request(WebServer web, String path) {
+        return HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + web.port() + "/api/hourly-errors" + path))
+                .timeout(Duration.ofSeconds(10));
+    }
+
+    private static HttpRequest.Builder post(WebServer web, String path, Map<String, Object> payload) throws IOException {
+        return request(web, path).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(Json.MAPPER.writeValueAsString(payload)));
+    }
+
+    private static HttpRequest.Builder adminPost(WebServer web, String path, Map<String, Object> payload) throws IOException {
+        return post(web, path, payload).header("X-Requested-With", "foya-admin");
+    }
+
+    private HttpResponse<String> send(HttpRequest.Builder request) throws IOException, InterruptedException {
+        return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static JsonNode json(HttpResponse<String> response, int status) throws IOException {
+        assertEquals(status, response.statusCode(), response.body());
+        return Json.MAPPER.readTree(response.body());
     }
 
     private WorkerService worker() throws IOException {

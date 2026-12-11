@@ -1,5 +1,7 @@
 package com.foya.worker;
 
+import com.fasterxml.jackson.databind.JsonNode;
+
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -11,6 +13,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 public final class WorkerService implements AutoCloseable {
@@ -61,6 +64,13 @@ public final class WorkerService implements AutoCloseable {
     private final Path hourlyDeliveriesFile;
     private HourlyDeliveries hourlyDeliveries;
     private record HourlyDeliveries(long windowEnd, Map<String,String> recipients) {}
+    private record HourlyPreview(Instant expiresAt, String text, Set<String> attemptedTargets) {}
+    private static final int MAX_HOURLY_PREVIEWS = 20;
+    private static final Duration HOURLY_PREVIEW_TTL = Duration.ofMinutes(10);
+    private final Map<String,HourlyPreview> hourlyPreviews = new LinkedHashMap<>();
+    private final String hourlyTargetSalt = UUID.randomUUID().toString();
+    private final Semaphore hourlyPreviewRequests = new Semaphore(2);
+    private final Semaphore hourlyTestDeliveries = new Semaphore(2);
     private static final class HourlyWindow {
         final ZonedDateTime end;
         Instant retryAt = Instant.MIN;
@@ -244,12 +254,88 @@ public final class WorkerService implements AutoCloseable {
     private static String recipientKey(AppConfig config, String timezone) {
         return digest(timezone + "\n" + config.telegramChatId + "\n" + config.telegramThreadId + "\n" + config.telegramBotToken);
     }
+    private String hourlyTargetId(DeliveryTarget target) {
+        return digest(hourlyTargetSalt + "\n" + recipientKey(target.config(), HourlyErrorReport.SHANGHAI.getId()));
+    }
+    public Map<String,Object> hourlyErrorTargets() {
+        return Map.of("targets", targets(configs.snapshot()).stream().map(target -> Map.of(
+                "id", hourlyTargetId(target), "botName", target.bot().name,
+                "chatId", target.config().telegramChatId, "threadId", target.config().telegramThreadId)).toList());
+    }
+    public Map<String,Object> previewHourlyErrors(JsonNode input) throws Exception {
+        if (input == null || !input.isObject()) throw new IllegalArgumentException("预览请求应为 JSON 对象。");
+        JsonNode includeAi = input.path("includeAi");
+        if (input.size() > 1 || (input.size() == 1 && !includeAi.isBoolean()))
+            throw new IllegalArgumentException("预览请求只能包含布尔值 includeAi。");
+        if (!hourlyPreviewRequests.tryAcquire()) throw new IllegalStateException("正在生成小时错误预览，请稍后再试。");
+        try {
+            AppConfig config = configs.snapshot();
+            ZonedDateTime end = hourlyWindowEnd(Instant.now());
+            var report = loadHourlyErrorReport(config, end);
+            String text = includeAi.asBoolean(false) ? hourlyReportText(config, report) : report.text();
+            String id = UUID.randomUUID().toString();
+            Instant now = Instant.now();
+            synchronized (hourlyPreviews) {
+                hourlyPreviews.values().removeIf(preview -> !now.isBefore(preview.expiresAt()));
+                if (hourlyPreviews.size() >= MAX_HOURLY_PREVIEWS) hourlyPreviews.remove(hourlyPreviews.keySet().iterator().next());
+                hourlyPreviews.put(id, new HourlyPreview(now.plus(HOURLY_PREVIEW_TTL), text, new HashSet<>()));
+            }
+            return Map.of("id", id, "text", text, "failureCount", report.failureCount(),
+                    "windowStart", end.minusHours(1).toOffsetDateTime().toString(), "windowEnd", end.toOffsetDateTime().toString());
+        } finally {
+            hourlyPreviewRequests.release();
+        }
+    }
+    public Map<String,Object> sendHourlyErrorTest(JsonNode input) throws IOException {
+        if (input == null || !input.isObject() || input.size() != 2)
+            throw new IllegalArgumentException("请提供有效的预览和接收目标。");
+        String previewId = input.path("previewId").textValue();
+        String targetId = input.path("targetId").textValue();
+        if (previewId == null || targetId == null
+                || !previewId.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+                || !targetId.matches("[0-9a-f]{64}"))
+            throw new IllegalArgumentException("请提供有效的预览和接收目标。");
+        if (!hourlyTestDeliveries.tryAcquire()) throw new IllegalStateException("正在试发小时错误汇总，请稍后再试。");
+        try {
+            DeliveryTarget target = targets(configs.snapshot()).stream().filter(item -> hourlyTargetId(item).equals(targetId)).findFirst()
+                    .orElseThrow(() -> new IllegalStateException("接收目标已失效，请刷新接收目标列表。"));
+            String text;
+            synchronized (hourlyPreviews) {
+                Instant now = Instant.now();
+                hourlyPreviews.values().removeIf(preview -> !now.isBefore(preview.expiresAt()));
+                HourlyPreview preview = hourlyPreviews.get(previewId);
+                if (preview == null) throw new IllegalStateException("小时错误预览不存在或已过期，请重新生成。");
+                // Reserve before calling Telegram because a failed request may already have reached the recipient.
+                if (!preview.attemptedTargets().add(targetId))
+                    throw new IllegalStateException("此预览已向该目标尝试发送，请先核对 Telegram 聊天记录。");
+                text = preview.text();
+            }
+            String label = "小时错误监控试发 · " + target.bot().name + " → " + target.config().telegramChatId;
+            try {
+                Map<String,Object> result = telegram.sendReport(target.config(), "【小时错误监控 · 试发】\n\n" + text);
+                jobs.log("info", label + " 已发送");
+                return Map.of("message", "小时错误汇总已试发至 Telegram。", "count", result.get("count"));
+            } catch (IOException e) {
+                jobs.log("error", label + " 试发失败或待确认：" + JobManager.safeError(e));
+                throw e;
+            }
+        } finally {
+            hourlyTestDeliveries.release();
+        }
+    }
+    private static ZonedDateTime hourlyWindowEnd(Instant now) {
+        return now.atZone(HourlyErrorReport.SHANGHAI).truncatedTo(ChronoUnit.HOURS);
+    }
+    private HourlyErrorReport.Report loadHourlyErrorReport(AppConfig config, ZonedDateTime end) throws Exception {
+        ZonedDateTime start = end.minusHours(1);
+        return HourlyErrorReport.build(config, start, end, hourlyTasks.failedTasks(config, start, end));
+    }
     void hourlyErrorTick(Instant now) {
         try {
             AppConfig config = configs.snapshot();
             if (!config.hourlyErrorEnabled || hourlyDeliveries == null) return;
             ZoneId zone = HourlyErrorReport.SHANGHAI;
-            ZonedDateTime end = now.atZone(zone).truncatedTo(ChronoUnit.HOURS);
+            ZonedDateTime end = hourlyWindowEnd(now);
             long windowEnd = end.toEpochSecond();
             if (windowEnd < hourlyDeliveries.windowEnd()) return;
             Map<String,String> attempted = windowEnd == hourlyDeliveries.windowEnd() ? hourlyDeliveries.recipients() : Map.of();
@@ -265,7 +351,7 @@ public final class WorkerService implements AutoCloseable {
                 hourlyWindow.retryAt = now.plusSeconds(300);
                 ZonedDateTime start = end.minusHours(1);
                 try {
-                    var report = HourlyErrorReport.build(config, start, end, hourlyTasks.failedTasks(config, start, end));
+                    var report = loadHourlyErrorReport(config, end);
                     hourlyWindow.text = hourlyReportText(config, report);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();

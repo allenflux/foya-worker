@@ -74,6 +74,9 @@ public final class WebServer implements AutoCloseable {
                     worker.jobs.log("info", "名称、单价映射及金额统计配置已更新"); json(exchange, 200, worker.configs.mappings());
                 }
                 case "GET /api/status" -> json(exchange, 200, worker.status());
+                case "GET /api/hourly-errors/targets" -> json(exchange, 200, worker.hourlyErrorTargets());
+                case "POST /api/hourly-errors/preview" -> json(exchange, 200, worker.previewHourlyErrors(body(exchange)));
+                case "POST /api/hourly-errors/send" -> json(exchange, 200, worker.sendHourlyErrorTest(body(exchange)));
                 case "GET /api/tasks" -> json(exchange, 200, taskQueries.list(worker.configs.snapshot(), taskParams(exchange)));
                 case "POST /api/tasks/lookup" -> json(exchange, 200, taskQueries.lookup(worker.configs.snapshot(), body(exchange)));
                 case "GET /api/tasks/statistics" -> json(exchange, 200, taskQueries.statistics(worker.configs.snapshot(), taskParams(exchange)));

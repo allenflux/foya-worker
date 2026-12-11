@@ -8,6 +8,7 @@ const viewNames = {
   home:['首页','Home'],
   overview:['日统计','Daily stats'],
   tasks:['P0 任务','P0 tasks'],
+  'hourly-errors':['小时错误监控','Hourly error monitoring'],
   'task-lookup':['单条任务查询','Task lookup'],
   settings:['配置','Settings'],
   mappings:['映射','Mappings'],
@@ -18,6 +19,10 @@ let overviewOpened = false;
 let reportSequence = 0;
 let mappingsLoaded = false;
 let mappingsLoading = false;
+const hourly = {
+  targets:[], targetsState:'idle', preview:null, previewState:'idle', sendState:'idle',
+  saving:false, includeAi:null, confirmation:null, attemptedTargets:new Set()
+};
 const numberFormat = new Intl.NumberFormat('en-US', {maximumFractionDigits:2});
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const number = (value) => value == null ? '—' : numberFormat.format(Number(value));
@@ -258,6 +263,7 @@ function renderViewName() {
 function setView(event) {
   const target = renderViewName();
   const switched = state.view !== target;
+  if (switched && target !== 'hourly-errors' && $('#hourly-send-dialog').open) $('#hourly-send-dialog').close();
   state.view = target;
   document.body.dataset.view = target;
   document.querySelectorAll('.view').forEach((el) => el.classList.toggle('active',el.id === `view-${target}`));
@@ -277,6 +283,7 @@ function loadModule(view) {
     void loadReport({silent:true});
   }
   if (view === 'mappings') void loadMappings();
+  if (view === 'hourly-errors' && state.config) void refreshHourlyTargets();
 }
 
 function handleError(error,context=appText('页面操作','Page action')) {
@@ -412,6 +419,7 @@ function renderConfigLabels(config) {
 function renderConfig(config) {
   reportAiController?.abort();
   state.config = config;
+  syncHourlyConfig();
   const form = $('#config-form');
   for(const name of ['p0Endpoint','cacheUploadUrl','p0ApiKeyFile','p0TimeFormat','timezone','sendTime','reportDays','p0MaxAttempts','llmBaseUrl','llmModel','llmTimeoutSeconds']) {
     if (config[name] != null && form.elements[name]) form.elements[name].value = config[name];
@@ -454,6 +462,113 @@ function updateActions() {
   $('#send-button').disabled = running || state.busy.has('#send-button') || state.busy.has('#summary-button') || !state.report || readyBots().length === 0;
   $('#copy-button').disabled = !state.report;
   $('#summary-button').disabled = running || !state.report || state.busy.has('#summary-button');
+}
+
+function hourlyAiReady() {
+  return Boolean(state.config?.llmEnabled && state.config?.llmApiKeyConfigured);
+}
+
+function selectedHourlyTarget() {
+  return hourly.targets.find((target) => target.id === $('#hourly-target').value);
+}
+
+function hourlyTargetLabel(target) {
+  return [target.botName, target.chatId, target.threadId ? appText(`话题 ${target.threadId}`,`Topic ${target.threadId}`) : '']
+    .filter(Boolean).join(' · ');
+}
+
+function hourlyPeriod(preview) {
+  const start = new Date(preview.windowStart), end = new Date(preview.windowEnd);
+  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) return '';
+  const format = new Intl.DateTimeFormat(window.AppLanguage.locale(), {
+    timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'
+  });
+  return `${format.format(start)} – ${format.format(end)} · Asia/Shanghai`;
+}
+
+function syncHourlyConfig() {
+  $('#hourly-enabled').checked = Boolean(state.config?.hourlyErrorEnabled);
+  $('#hourly-include-ai').checked = hourlyAiReady() && (hourly.includeAi ?? true);
+  updateHourlyActions();
+}
+
+function updateHourlyActions() {
+  const hasConfig = Boolean(state.config);
+  const enabled = Boolean(state.config?.hourlyErrorEnabled);
+  const canSave = hasConfig && $('#hourly-enabled').checked !== enabled;
+  const generating = hourly.previewState === 'loading';
+  const sending = hourly.sendState === 'loading';
+  const target = selectedHourlyTarget();
+  $('#hourly-enabled').disabled = !hasConfig || hourly.saving;
+  $('#hourly-save').disabled = !canSave || hourly.saving;
+  $('#hourly-schedule-state').textContent = hourly.saving ? appText('正在保存…','Saving…')
+    : !hasConfig ? appText('等待加载配置','Waiting for settings')
+    : canSave ? appText('有未保存更改','Unsaved changes')
+    : enabled ? appText('已启用','Enabled') : appText('已关闭','Off');
+  const aiReady = hourlyAiReady();
+  $('#hourly-include-ai').disabled = !aiReady || generating || sending;
+  $('#hourly-ai-state').textContent = aiReady
+    ? appText('使用已保存的模型配置。','Uses the saved model settings.')
+    : appText('请先启用 AI 并配置密钥。','Enable AI and configure a key in Settings.');
+  $('#hourly-preview').disabled = !hasConfig || generating || sending;
+  $('#hourly-copy').disabled = !hourly.preview || generating;
+  $('#hourly-refresh-targets').disabled = hourly.targetsState === 'loading' || sending;
+  $('#hourly-target').disabled = hourly.targetsState !== 'ready' || !hourly.targets.length || sending;
+  $('#hourly-send').disabled = !hourly.preview || !target || hourly.targetsState !== 'ready'
+    || generating || sending || hourly.attemptedTargets.has(target.id);
+}
+
+function renderHourlyTargets() {
+  const select = $('#hourly-target');
+  const selected = select.value;
+  const options = hourly.targets.map((target) => new Option(hourlyTargetLabel(target),target.id));
+  select.replaceChildren(new Option(appText('选择接收会话','Select a recipient'),''),...options);
+  if (hourly.targets.some((target) => target.id === selected)) select.value = selected;
+  const count = hourly.targets.length;
+  $('#hourly-targets-state').textContent = hourly.targetsState === 'loading' ? appText('正在读取接收会话…','Loading recipients…')
+    : hourly.targetsState === 'error' ? appText('读取失败，请刷新。','Could not load recipients. Refresh to retry.')
+    : count ? appText(`${count} 个可用会话`,`${count} available ${count === 1 ? 'recipient' : 'recipients'}`)
+    : appText('暂无可用会话。请启用机器人并配置 Chat ID，或在 Telegram 上发送 /start。','No recipients available. Enable a bot and set a Chat ID, or send /start in Telegram.');
+  updateHourlyActions();
+}
+
+async function refreshHourlyTargets() {
+  if (hourly.targetsState === 'loading') return;
+  hourly.targetsState = 'loading';
+  renderHourlyTargets();
+  try {
+    const result = await api('/api/hourly-errors/targets');
+    hourly.targets = result.targets;
+    hourly.targetsState = 'ready';
+  } catch (error) {
+    hourly.targetsState = 'error';
+    handleError(error,appText('读取试发接收会话','Load test recipients'));
+  } finally {
+    renderHourlyTargets();
+  }
+}
+
+function renderHourlyPreview() {
+  const output = $('#hourly-report-text');
+  const status = $('#hourly-preview-state');
+  output.hidden = !hourly.preview;
+  output.textContent = hourly.preview?.text || '';
+  status.hidden = Boolean(hourly.preview);
+  status.textContent = hourly.previewState === 'loading' ? appText('正在读取 P0 失败任务并生成预览…','Loading failed P0 tasks and generating the preview…')
+    : hourly.previewState === 'error' ? appText('预览未生成，可重试。','Preview unavailable. Try again.')
+    : appText('点击「预览上一小时」加载统计。','Select “Preview last hour” to load statistics.');
+  updateHourlyActions();
+}
+
+function renderHourlySendState() {
+  const status = $('#hourly-send-state');
+  status.hidden = hourly.sendState === 'idle';
+  status.textContent = hourly.sendState === 'loading' ? appText('正在向选定会话试发…','Sending a test to the selected recipient…')
+    : hourly.sendState === 'success' ? appText('已试发，请查看 Telegram。','Test sent. Check Telegram.')
+    : appText('试发未获确认。请先核对 Telegram 聊天记录，再重新预览。','Test delivery was not confirmed. Check the Telegram conversation before generating another preview.');
+  status.classList.toggle('text-danger',hourly.sendState === 'error');
+  status.classList.toggle('text-success',hourly.sendState === 'success');
+  updateHourlyActions();
 }
 
 function renderReport(report) {
@@ -829,6 +944,86 @@ $('#config-form').addEventListener('submit',(event) => {
     if (overviewOpened) await loadReport({silent:true});
   },['正在保存','Saving…']);
 });
+$('#hourly-enabled').addEventListener('change',updateHourlyActions);
+$('#hourly-schedule-form').addEventListener('submit',async(event) => {
+  event.preventDefault();
+  if ($('#hourly-save').disabled) return;
+  hourly.saving = true;
+  updateHourlyActions();
+  try {
+    const {hourlyErrorEnabled} = await api('/api/config',{
+      method:'PUT',body:JSON.stringify({hourlyErrorEnabled:$('#hourly-enabled').checked})
+    });
+    state.config = {...state.config,hourlyErrorEnabled};
+    $('#config-form').elements.hourlyErrorEnabled.checked = Boolean(hourlyErrorEnabled);
+    syncHourlyConfig();
+    toast(appText('小时推送配置已保存。','Hourly delivery settings saved.'));
+  } catch (error) {
+    handleError(error,appText('保存小时推送配置','Save hourly delivery settings'));
+  } finally {
+    hourly.saving = false;
+    updateHourlyActions();
+  }
+});
+$('#hourly-refresh-targets').addEventListener('click',refreshHourlyTargets);
+$('#hourly-target').addEventListener('change',() => {
+  if (hourly.sendState !== 'loading') hourly.sendState = 'idle';
+  renderHourlySendState();
+});
+$('#hourly-include-ai').addEventListener('change',(event) => {hourly.includeAi = event.target.checked;});
+$('#hourly-preview').addEventListener('click',async() => {
+  if ($('#hourly-preview').disabled) return;
+  const includeAi = hourlyAiReady() && $('#hourly-include-ai').checked;
+  hourly.preview = null;
+  hourly.previewState = 'loading';
+  hourly.sendState = 'idle';
+  hourly.attemptedTargets.clear();
+  renderHourlyPreview();
+  renderHourlySendState();
+  try {
+    hourly.preview = await api('/api/hourly-errors/preview',{
+      method:'POST',body:JSON.stringify({includeAi}),timeoutMs:150000
+    });
+    hourly.previewState = 'ready';
+  } catch (error) {
+    hourly.previewState = 'error';
+    handleError(error,appText('生成小时汇总预览','Preview hourly errors'));
+  } finally {
+    renderHourlyPreview();
+  }
+});
+$('#hourly-copy').addEventListener('click',() => withButton('#hourly-copy',async () => {
+  if (!hourly.preview) return;
+  await copyText(hourly.preview.text);
+  toast(appText('报表已复制。','Report copied.'));
+}));
+$('#hourly-send-form').addEventListener('submit',(event) => {
+  event.preventDefault();
+  const target = selectedHourlyTarget();
+  if ($('#hourly-send').disabled || !hourly.preview || !target) return;
+  hourly.confirmation = {previewId:hourly.preview.id,targetId:target.id};
+  $('#hourly-confirm-target').textContent = hourlyTargetLabel(target);
+  $('#hourly-confirm-period').textContent = hourlyPeriod(hourly.preview);
+  $('#hourly-send-dialog').showModal();
+});
+$('#hourly-send-dialog').addEventListener('close',() => {hourly.confirmation = null;});
+$('#hourly-confirm-send').addEventListener('click',async () => {
+  const request = hourly.confirmation;
+  if (!request || hourly.sendState === 'loading') return;
+  $('#hourly-send-dialog').close();
+  hourly.attemptedTargets.add(request.targetId);
+  hourly.sendState = 'loading';
+  renderHourlySendState();
+  try {
+    await api('/api/hourly-errors/send',{method:'POST',body:JSON.stringify(request),timeoutMs:180000});
+    hourly.sendState = 'success';
+  } catch(error) {
+    hourly.sendState = 'error';
+    handleError(error,appText('试发 Telegram 小时报表','Send hourly Telegram test'));
+  } finally {
+    renderHourlySendState();
+  }
+});
 $('#mapping-form').addEventListener('submit',(event) => {
   event.preventDefault();
   withButton('#save-mappings',async () => {
@@ -1007,6 +1202,14 @@ window.addEventListener('app-language-change',() => {
   renderReportView(state.report);
   if (state.status) renderStatusView(state.status);
   if (state.report && $('#send-dialog').classList.contains('show')) renderSendDialog(selectedTargets());
+  renderHourlyTargets();
+  renderHourlyPreview();
+  renderHourlySendState();
+  if ($('#hourly-send-dialog').open && hourly.confirmation && hourly.preview) {
+    const target = hourly.targets.find((item) => item.id === hourly.confirmation.targetId);
+    if (target) $('#hourly-confirm-target').textContent = hourlyTargetLabel(target);
+    $('#hourly-confirm-period').textContent = hourlyPeriod(hourly.preview);
+  }
   updatePriceCount();
   renderErrorMessage();
   $('#toast').classList.add('hidden');
@@ -1021,6 +1224,7 @@ async function initialize() {
 }
 
 $('#end-date').value=yesterday();
+renderHourlyTargets();renderHourlyPreview();renderHourlySendState();
 setView();initialize();
 setInterval(() => {if(document.visibilityState==='visible') refreshStatus().catch(() => {});},3000);
 document.addEventListener('visibilitychange',() => {if(document.visibilityState==='visible') refreshStatus().catch(() => {});});

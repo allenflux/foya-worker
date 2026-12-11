@@ -62,6 +62,11 @@
         <span class="home-tool-copy"><strong data-en="P0 tasks">P0 任务</strong><span data-en="Filter tasks by time and status">按时间和状态筛选任务</span></span>
         <svg class="home-tool-arrow" aria-hidden="true"><use href="#i-arrow"/></svg>
       </a></li>
+      <li><a class="home-tool" href="#hourly-errors">
+        <span class="home-tool-icon"><svg aria-hidden="true"><use href="#i-info"/></svg></span>
+        <span class="home-tool-copy"><strong data-en="Hourly error monitoring">小时错误监控</strong><span data-en="Configure, preview and test Telegram delivery">配置、预览与试发 Telegram 错误汇总</span></span>
+        <svg class="home-tool-arrow" aria-hidden="true"><use href="#i-arrow"/></svg>
+      </a></li>
       <li><a class="home-tool" href="#task-lookup">
         <span class="home-tool-icon"><svg aria-hidden="true"><use href="#i-search"/></svg></span>
         <span class="home-tool-copy"><strong data-en="Task lookup">单条查询</strong><span data-en="Search by Task ID or UUID">按 Task ID 或 UUID 查找</span></span>
@@ -84,6 +89,71 @@
       </a></li>
     </ul>
   </nav>
+</section>
+<section id="view-hourly-errors" class="view" aria-labelledby="hourly-errors-title">
+  <div class="page-heading">
+    <h1 class="h5 mb-0" id="hourly-errors-title" data-en="Hourly error monitoring">小时错误监控</h1>
+    <p class="page-description" data-en="See tasks created in the last full hour that are currently failed. The report uses Asia/Shanghai time.">查看上一完整小时内创建、查询时为失败的任务。统计窗口使用上海时间。</p>
+  </div>
+  <div class="hourly-workspace">
+    <section class="hourly-panel" aria-labelledby="hourly-schedule-title">
+      <form id="hourly-schedule-form">
+        <h2 class="h6" id="hourly-schedule-title" data-en="Automatic delivery">自动推送</h2>
+        <p class="small text-body-secondary" id="hourly-schedule-hint" data-en="After each hour, deliver the previous hour’s report to all configured recipients.">每个整点后，将上一小时的汇总发送至所有已配置的接收会话。</p>
+        <label class="form-check form-switch small mb-3">
+          <input class="form-check-input" id="hourly-enabled" type="checkbox" role="switch" aria-describedby="hourly-schedule-hint" disabled>
+          <span class="form-check-label" data-en="Enable hourly delivery">启用小时推送</span>
+        </label>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+          <button class="btn btn-outline-primary btn-sm" id="hourly-save" type="submit" disabled data-en="Save delivery settings">保存推送配置</button>
+          <p class="small text-body-secondary mb-0" id="hourly-schedule-state" role="status"></p>
+        </div>
+      </form>
+      <div class="hourly-panel-divider">
+        <div class="d-flex flex-wrap align-items-start justify-content-between gap-2">
+          <h2 class="h6 mb-0" data-en="Telegram recipients">Telegram 接收会话</h2>
+          <button class="btn btn-outline-secondary btn-sm" id="hourly-refresh-targets" type="button" data-en="Refresh">刷新</button>
+        </div>
+        <p class="small text-body-secondary mt-2 mb-2" id="hourly-targets-state" role="status"></p>
+        <a class="small" href="#settings" data-en="Manage bots and AI settings">管理机器人与 AI 配置</a>
+      </div>
+    </section>
+    <section class="hourly-panel" aria-labelledby="hourly-preview-title">
+      <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
+        <h2 class="h6 mb-0" id="hourly-preview-title" data-en="Report preview">报告预览</h2>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+          <button class="btn btn-outline-secondary btn-sm" id="hourly-copy" type="button" disabled data-en="Copy report">复制报表</button>
+          <button class="btn btn-primary btn-sm d-inline-flex align-items-center gap-2" id="hourly-preview" type="button" disabled><svg aria-hidden="true"><use href="#i-refresh"/></svg><span data-en="Preview last hour">预览上一小时</span></button>
+        </div>
+      </div>
+      <div class="d-flex flex-wrap align-items-center gap-2 mt-3">
+        <label class="form-check small mb-0"><input class="form-check-input" id="hourly-include-ai" type="checkbox" aria-describedby="hourly-ai-state" disabled><span class="form-check-label" data-en="Include AI investigation notes">附加 AI 排查建议</span></label>
+        <span class="small text-body-secondary" id="hourly-ai-state"></span>
+      </div>
+      <div class="hourly-output mt-3">
+        <p class="small text-body-secondary mb-0" id="hourly-preview-state" role="status"></p>
+        <pre class="report-preview mb-0" id="hourly-report-text" hidden></pre>
+      </div>
+      <form class="hourly-panel-divider" id="hourly-send-form">
+        <label class="form-label small" for="hourly-target" data-en="Test delivery recipient">试发接收会话</label>
+        <div class="d-flex flex-wrap gap-2 align-items-start">
+          <select class="form-select form-select-sm hourly-target" id="hourly-target" aria-describedby="hourly-send-hint" required disabled><option value="" data-en="Select a recipient">选择接收会话</option></select>
+          <button class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-2" id="hourly-send" type="submit" disabled><svg aria-hidden="true"><use href="#i-send"/></svg><span data-en="Send Telegram test">试发 Telegram</span></button>
+        </div>
+        <p class="form-text mb-0" id="hourly-send-hint" data-en="Test delivery sends the preview to one recipient with a test label.">试发会向选定会话发送带「试发」标记的预览。</p>
+        <p class="small mb-0 mt-2" id="hourly-send-state" role="status" hidden></p>
+      </form>
+    </section>
+  </div>
+  <dialog class="hourly-confirm" id="hourly-send-dialog" aria-labelledby="hourly-confirm-title">
+    <h2 class="h5" id="hourly-confirm-title" data-en="Send a test to this Telegram chat?">向这个 Telegram 会话试发？</h2>
+    <p class="text-break mb-1" id="hourly-confirm-target"></p>
+    <p class="small text-body-secondary mb-3" id="hourly-confirm-period"></p>
+    <form class="d-flex flex-wrap justify-content-end gap-2" method="dialog">
+      <button class="btn btn-outline-secondary btn-sm" type="submit" autofocus data-en="Cancel">取消</button>
+      <button class="btn btn-primary btn-sm" id="hourly-confirm-send" type="button" data-en="Confirm test">确认试发</button>
+    </form>
+  </dialog>
 </section>
 <section id="view-overview" class="view" aria-labelledby="overview-title">
           <div class="page-heading d-flex flex-wrap justify-content-between align-items-center gap-3 mb-3"><div><h1 id="overview-title" class="h5 mb-0" data-en="Daily stats">日统计</h1><p class="page-description" data-en="Daily totals, channels, and workflows.">每日趋势、渠道与工作流表现，一处查看。</p></div><div class="d-flex flex-wrap align-items-center gap-2"><label class="input-group input-group-sm date-control"><span class="input-group-text"><svg><use href="#i-calendar"/></svg><span class="ms-2" data-en="Through">统计截至</span></span><input class="form-control" type="date" id="end-date" aria-label="统计结束日期" data-en-aria-label="Report end date"></label><button class="btn btn-primary btn-sm d-inline-flex align-items-center gap-2" id="pull-button"><svg><use href="#i-refresh"/></svg><span data-en="Refresh stats">刷新统计</span></button></div></div>
@@ -222,6 +292,7 @@
     <span class="form-check-label" data-en="Hourly error monitoring">小时错误监控</span>
   </label>
   <p class="form-text mb-0" id="hourly-error-hint" data-en="At each hour in Asia/Shanghai, enabled bots report tasks created in the previous hour that are currently failed. Samples include full UUIDs and workflow names.">每个上海时间整点由已启用的机器人汇总上一小时创建且当前为失败状态的任务。样本显示完整 UUID 和 Workflow name。</p>
+  <a class="small" href="#hourly-errors" data-en="Preview and test hourly reports">预览和试发小时汇总</a>
 </div></section><div class="accordion mb-3" id="advanced-settings"><div class="accordion-item"><h2 class="accordion-header"><button class="accordion-button collapsed py-3 small" type="button" data-bs-toggle="collapse" data-bs-target="#p0-advanced" aria-expanded="false" aria-controls="p0-advanced" data-en="P0 data source">P0 数据源 / 每页最多尝试 50 次</button></h2><div id="p0-advanced" class="accordion-collapse collapse"><div class="accordion-body p-0"><div class="px-3 pt-3"><span class="badge text-bg-light border fw-normal" id="p0-config-state" data-en="No key configured">未设置密钥</span></div><div class="card-body"><div class="row g-3">
               <div class="col-12"><label class="form-label small" for="p0-endpoint" data-en="Endpoint URL">接口地址</label><input class="form-control form-control-sm" id="p0-endpoint" name="p0Endpoint" type="url" required placeholder="https://p0-function.inaiai.com/api/tasks/list"><div class="form-text" data-en="Uses GET with canary: true. Sends the apikey header when a key is configured.">固定使用 GET 和 canary: true；有密钥时携带 apikey 请求头。</div></div>
               <div class="col-12"><label class="form-label small" for="cache-upload-url" data-en="Remote cache upload URL">远程统计缓存 · 上传地址</label><input class="form-control form-control-sm" id="cache-upload-url" name="cacheUploadUrl" type="url" required value="http://allenflux.tech:8090/upload"><div class="form-text" data-en="Daily summaries are uploaded here and can be reused after a restart. Settings and bot credentials stay in the deployment volume.">每日汇总上传文件服务；前 9 天从远端读取，容器重启也能复用。缓存不写本地；设置和机器人凭据仍保存在部署数据卷，不上传。</div></div>

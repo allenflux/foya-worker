@@ -221,6 +221,14 @@ textarea.form-control { padding: 13px 14px; line-height: 1.8; font-size: 13px; }
 .table th:last-child { border-top-right-radius: 6px; border-bottom-right-radius: 6px; }
 .table-responsive { scrollbar-width: thin; scrollbar-color: #ccc transparent; }
 .report-preview { font-family: inherit; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.75; color: var(--app-ink); }
+.hourly-workspace { display: grid; gap: 16px; align-items: start; }
+.hourly-panel { min-width: 0; border: 1px solid var(--app-line); border-radius: var(--app-radius); padding: clamp(14px, 2vw, 22px); }
+.hourly-panel-divider { border-top: 1px solid var(--app-line); margin-top: 18px; padding-top: 18px; }
+.hourly-output { min-height: 105px; padding: 14px 16px; border-radius: var(--app-radius); background: var(--app-soft); }
+.hourly-target { flex: 1 1 15rem; min-width: 0; max-width: 100%; }
+.hourly-confirm { width: min(440px, calc(100% - 32px)); border: 1px solid var(--app-line); border-radius: var(--app-radius); padding: 22px; color: var(--app-ink); background: var(--app-surface); }
+.hourly-confirm::backdrop { background: rgb(0 0 0 / 40%); }
+@media (min-width: 992px) { .hourly-workspace { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); } }
 .report-scroll { max-height: 38rem; overflow: auto; border-radius: var(--app-radius); background: var(--app-soft) !important; padding: 18px !important; }
 .report-scroll > .card { background: transparent; }
 .report-scroll .card-body { padding: 0 !important; }
