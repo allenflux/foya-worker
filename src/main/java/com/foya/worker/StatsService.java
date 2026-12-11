@@ -15,12 +15,36 @@ public final class StatsService {
     private final DailyCacheStore cacheStore;
     private final P0Client client;
     public record Progress(String date, int completedHours, int totalHours, int requests, long count) {}
-    private record Key(String hash, String workflow) {}
     private static final class Aggregate {
         long count;
         long missingFeeCount;
         BigDecimal fee = BigDecimal.ZERO;
-        void add(BigDecimal amount) { count++; if (amount == null) missingFeeCount++; else fee = fee.add(amount); }
+        BigDecimal imageUnits = BigDecimal.ZERO;
+        long imageKnownCount;
+        BigDecimal outputSeconds = BigDecimal.ZERO;
+        long outputKnownCount;
+        BigDecimal inputAudioSeconds = BigDecimal.ZERO;
+        long inputAudioKnownCount;
+
+        void add(P0Client.Task task) {
+            count++;
+            if (task.fee() == null) missingFeeCount++;
+            else fee = fee.add(task.fee());
+            DailyStats.Billing billing = task.billing();
+            if (billing == null) return;
+            imageUnits = imageUnits.add(billing.imageUnits());
+            imageKnownCount += billing.imageKnownCount();
+            outputSeconds = outputSeconds.add(billing.outputSeconds());
+            outputKnownCount += billing.outputKnownCount();
+            inputAudioSeconds = inputAudioSeconds.add(billing.inputAudioSeconds());
+            inputAudioKnownCount += billing.inputAudioKnownCount();
+        }
+
+        DailyStats.Bucket bucket(DailyStats.BucketKey key) {
+            var billing = new DailyStats.Billing(key.workflowName(), key.imageTier(), key.videoTier(),
+                    imageUnits, imageKnownCount, outputSeconds, outputKnownCount, inputAudioSeconds, inputAudioKnownCount);
+            return new DailyStats.Bucket(key.hashKey(), key.taskType(), count, fee, missingFeeCount, billing);
+        }
     }
 
     public StatsService(Path dataDir) { this(new RemoteDailyCacheStore()); }
@@ -37,7 +61,7 @@ public final class StatsService {
         String apiKey = P0Client.resolveApiKey(config);
         String fingerprint = fingerprint(config, apiKey);
         if (!force) {
-            DailyStats cached = readDay(config, day, fingerprint);
+            DailyStats cached = readDay(config, day, fingerprint, legacyFingerprint(config, apiKey));
             if (cached != null) return cached;
         }
         ZonedDateTime start = day.atStartOfDay(zone);
@@ -52,7 +76,7 @@ public final class StatsService {
         AtomicInteger requests = new AtomicInteger();
         AtomicInteger completed = new AtomicInteger();
         AtomicLong count = new AtomicLong();
-        Map<Key, Aggregate> totals = new HashMap<>();
+        Map<DailyStats.BucketKey, Aggregate> totals = new HashMap<>();
         Set<String> feeWarnings = new LinkedHashSet<>();
         Set<String> seenIds = ConcurrentHashMap.newKeySet();
         Consumer<Progress> observer = progress == null ? p -> {} : progress;
@@ -72,7 +96,8 @@ public final class StatsService {
                                 || !task.createdAt().isBefore(slice[1].toInstant())) continue;
                         if (task.id() != null && !seenIds.add(task.id())) continue;
                         synchronized (totals) {
-                            totals.computeIfAbsent(new Key(task.hashKey(), task.taskType()), ignored -> new Aggregate()).add(task.fee());
+                            var key = DailyStats.BucketKey.from(task.hashKey(), task.taskType(), task.billing());
+                            totals.computeIfAbsent(key, ignored -> new Aggregate()).add(task);
                             if (task.feeWarning() != null && feeWarnings.size() < 10) feeWarnings.add(task.feeWarning());
                         }
                         count.incrementAndGet();
@@ -91,15 +116,20 @@ public final class StatsService {
                 }
             }
             DailyStats result = new DailyStats();
+            result.schemaVersion = DailyStats.BILLING_SCHEMA;
             result.date = day.toString();
             result.timezone = config.timezone;
             result.fetchedAt = Instant.now().toString();
             result.sourceFingerprint = fingerprint;
             result.requestCount = requests.get();
-            totals.entrySet().stream().sorted(Comparator.comparing((Map.Entry<Key, Aggregate> e) -> e.getKey().hash)
-                    .thenComparing(e -> e.getKey().workflow)).forEach(entry -> {
+            Comparator<DailyStats.BucketKey> order = Comparator.comparing(DailyStats.BucketKey::hashKey)
+                    .thenComparing(DailyStats.BucketKey::taskType)
+                    .thenComparing(DailyStats.BucketKey::workflowName)
+                    .thenComparing(DailyStats.BucketKey::imageTier)
+                    .thenComparing(DailyStats.BucketKey::videoTier);
+            totals.entrySet().stream().sorted(Map.Entry.comparingByKey(order)).forEach(entry -> {
                 Aggregate a = entry.getValue();
-                result.buckets.add(new DailyStats.Bucket(entry.getKey().hash, entry.getKey().workflow, a.count, a.fee, a.missingFeeCount));
+                result.buckets.add(a.bucket(entry.getKey()));
                 result.totalCount += a.count;
                 result.missingFeeCount += a.missingFeeCount;
                 result.totalFee = result.totalFee.add(a.fee);
@@ -131,36 +161,42 @@ public final class StatsService {
     /** Available complete days for cache inventory; incompatible or missing days are omitted. */
     public List<DailyStats> availableCachedDays(AppConfig config, LocalDate endDate, int days) throws IOException {
         if (days < 1 || days > 366) throw new IllegalArgumentException("缓存查询天数必须在 1–366 之间");
-        String fingerprint = fingerprint(config, P0Client.resolveApiKey(config));
+        String apiKey = P0Client.resolveApiKey(config);
+        String fingerprint = fingerprint(config, apiKey);
+        String legacy = legacyFingerprint(config, apiKey);
         List<DailyStats> result = new ArrayList<>();
         for (int i = 0; i < days; i++) {
-            DailyStats stats = readDay(config, endDate.minusDays(i), fingerprint);
+            DailyStats stats = readDay(config, endDate.minusDays(i), fingerprint, legacy);
             if (stats != null) result.add(stats);
         }
         return result;
     }
 
     public List<Map<String, Object>> cacheIndex(AppConfig config) throws IOException {
-        String fingerprint = fingerprint(config, P0Client.resolveApiKey(config));
-        List<Map<String, Object>> result = new ArrayList<>();
-        for (LocalDate date : cacheStore.dates(config, fingerprint).stream().distinct().sorted(Comparator.reverseOrder()).toList())
-            result.add(Map.of("date", date.toString(), "remote", true));
-        return result;
+        String apiKey = P0Client.resolveApiKey(config);
+        Set<LocalDate> dates = new TreeSet<>(Comparator.reverseOrder());
+        dates.addAll(cacheStore.dates(config, fingerprint(config, apiKey)));
+        dates.addAll(cacheStore.dates(config, legacyFingerprint(config, apiKey)));
+        return dates.stream().map(date -> Map.<String, Object>of("date", date.toString(), "remote", true)).toList();
+    }
+
+    private DailyStats readDay(AppConfig config, LocalDate day, String fingerprint, String legacy) throws IOException {
+        DailyStats result = readDay(config, day, fingerprint);
+        return result == null ? readDay(config, day, legacy) : result;
     }
 
     private DailyStats readDay(AppConfig config, LocalDate day, String fingerprint) throws IOException {
         DailyStats result = cacheStore.read(config, day, fingerprint);
         if (result == null) return null;
-        if (result.schemaVersion != 1 || !day.toString().equals(result.date) || !fingerprint.equals(result.sourceFingerprint)
+        if ((result.schemaVersion != DailyStats.LEGACY_SCHEMA && result.schemaVersion != DailyStats.BILLING_SCHEMA)
+                || !day.toString().equals(result.date) || !fingerprint.equals(result.sourceFingerprint)
                 || result.fetchedAt == null || result.timezone == null || result.buckets == null || result.totalFee == null) return null;
         long totalCount = 0;
         long missingFeeCount = 0;
         BigDecimal totalFee = BigDecimal.ZERO;
-        Set<Key> keys = new HashSet<>();
+        Set<DailyStats.BucketKey> keys = new HashSet<>();
         for (DailyStats.Bucket bucket : result.buckets) {
-            if (bucket == null || bucket.hashKey() == null || bucket.taskType() == null || bucket.count() < 1 || bucket.fee() == null
-                    || bucket.missingFeeCount() < 0 || bucket.missingFeeCount() > bucket.count()
-                    || !keys.add(new Key(bucket.hashKey(), bucket.taskType()))) return null;
+            if (bucket == null || !bucket.validFor(result.schemaVersion) || !keys.add(bucket.key())) return null;
             totalCount += bucket.count();
             missingFeeCount += bucket.missingFeeCount();
             totalFee = totalFee.add(bucket.fee());
@@ -170,9 +206,17 @@ public final class StatsService {
     }
 
     static String fingerprint(AppConfig config, String apiKey) {
+        return fingerprint(config, apiKey, "iso-microseconds-uuid-billing-v3");
+    }
+
+    static String legacyFingerprint(AppConfig config, String apiKey) {
+        return fingerprint(config, apiKey, "iso-microseconds-uuid-v2");
+    }
+
+    private static String fingerprint(AppConfig config, String apiKey, String countingContract) {
         try {
             // Counting-contract changes must not reuse aggregates produced by the old query/identity rules.
-            String source = "counting=iso-microseconds-uuid-v2\n" + config.p0Endpoint + "\n" + config.timezone
+            String source = "counting=" + countingContract + "\n" + config.p0Endpoint + "\n" + config.timezone
                     + "\n" + config.p0TimeFormat + "\nstatus=2\n" + apiKey;
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(source.getBytes(StandardCharsets.UTF_8)));
         } catch (Exception e) { throw new IllegalStateException("无法计算缓存数据源标识", e); }

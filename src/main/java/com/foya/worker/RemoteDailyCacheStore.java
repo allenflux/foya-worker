@@ -255,15 +255,14 @@ public final class RemoteDailyCacheStore implements DailyCacheStore {
     private static DailyStats decode(byte[] bytes, LocalDate date, String fingerprint) throws IOException {
         try {
             DailyStats day = Json.MAPPER.readValue(bytes, DailyStats.class);
-            if (day == null || day.schemaVersion != 1 || !date.toString().equals(day.date) || !fingerprint.equals(day.sourceFingerprint)
+            if (day == null || (day.schemaVersion != DailyStats.LEGACY_SCHEMA && day.schemaVersion != DailyStats.BILLING_SCHEMA)
+                    || !date.toString().equals(day.date) || !fingerprint.equals(day.sourceFingerprint)
                     || day.timezone == null || day.fetchedAt == null || day.totalFee == null || day.buckets == null) throw new IllegalArgumentException();
             long count = 0, missing = 0;
             BigDecimal fee = BigDecimal.ZERO;
-            Set<List<String>> keys = new HashSet<>();
+            Set<DailyStats.BucketKey> keys = new HashSet<>();
             for (DailyStats.Bucket bucket : day.buckets) {
-                if (bucket == null || bucket.hashKey() == null || bucket.taskType() == null || bucket.count() < 1 || bucket.fee() == null
-                        || bucket.missingFeeCount() < 0 || bucket.missingFeeCount() > bucket.count()
-                        || !keys.add(List.of(bucket.hashKey(), bucket.taskType()))) throw new IllegalArgumentException();
+                if (bucket == null || !bucket.validFor(day.schemaVersion) || !keys.add(bucket.key())) throw new IllegalArgumentException();
                 count = Math.addExact(count, bucket.count()); missing = Math.addExact(missing, bucket.missingFeeCount()); fee = fee.add(bucket.fee());
             }
             if (count != day.totalCount || missing != day.missingFeeCount || fee.compareTo(day.totalFee) != 0) throw new IllegalArgumentException();

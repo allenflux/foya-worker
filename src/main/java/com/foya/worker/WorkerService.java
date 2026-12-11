@@ -12,6 +12,7 @@ import java.time.*;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -61,27 +62,58 @@ public final class WorkerService implements AutoCloseable {
     }
     private final Path deliveriesFile;
     private final Map<String,Map<String,Object>> deliveries;
-    private final Path hourlyDeliveriesFile;
-    private HourlyDeliveries hourlyDeliveries;
+    private final HourlyMonitor hourlyErrors;
+    private final HourlyMonitor hourlyPending;
+    private enum HourlyKind {
+        ERROR("error", "小时错误", "小时异常监控", "小时错误监控", "failureCount"),
+        PENDING("pending", "小时 Pending", "小时 Pending", "小时 Pending", "pendingCount");
+
+        final String key;
+        final String summaryName;
+        final String logName;
+        final String testName;
+        final String countField;
+
+        HourlyKind(String key, String summaryName, String logName, String testName, String countField) {
+            this.key = key;
+            this.summaryName = summaryName;
+            this.logName = logName;
+            this.testName = testName;
+            this.countField = countField;
+        }
+
+        boolean enabled(AppConfig config) {
+            return this == ERROR ? config.hourlyErrorEnabled : config.hourlyPendingEnabled;
+        }
+
+        long revision(ConfigStore configs) {
+            return this == ERROR ? configs.hourlyScheduleRevision() : configs.hourlyPendingScheduleRevision();
+        }
+    }
     private record HourlyDeliveries(long windowEnd, Map<String,String> recipients) {}
     private record HourlyPreview(Instant expiresAt, String text, Set<String> attemptedTargets) {}
+    private record HourlyReportContent(String text, long count, Instant asOf) {}
     private static final int MAX_HOURLY_PREVIEWS = 20;
     private static final Duration HOURLY_PREVIEW_TTL = Duration.ofMinutes(10);
-    private final Map<String,HourlyPreview> hourlyPreviews = new LinkedHashMap<>();
     private final String hourlyTargetSalt = UUID.randomUUID().toString();
-    private final Semaphore hourlyPreviewRequests = new Semaphore(2);
-    private final Semaphore hourlyTestDeliveries = new Semaphore(2);
+    private static final Duration HOURLY_TRIGGER_TOLERANCE = Duration.ofSeconds(15);
+    private static final Duration HOURLY_RETRY_DELAY = Duration.ofMinutes(5);
     private static final class HourlyWindow {
         final ZonedDateTime end;
+        final AppConfig sourceConfig;
+        final Set<String> recipients;
+        final long scheduleRevision;
         Instant retryAt = Instant.MIN;
         int attempts;
-        String text;
 
-        HourlyWindow(ZonedDateTime end) { this.end = end; }
+        HourlyWindow(ZonedDateTime end, AppConfig sourceConfig, Set<String> recipients, long scheduleRevision) {
+            this.end = end;
+            this.sourceConfig = sourceConfig;
+            this.recipients = recipients;
+            this.scheduleRevision = scheduleRevision;
+        }
     }
-    private HourlyWindow hourlyWindow;
     private final TaskQueryService hourlyTasks = new TaskQueryService(Duration.ofMinutes(2));
-    private final ScheduledExecutorService hourlyScheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("hourly-error-scheduler").factory());
     private final Map<String,Integer> failedPullAttempts = new java.util.concurrent.ConcurrentHashMap<>();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("daily-scheduler").factory());
     private final ScheduledExecutorService discoveryScheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("telegram-discovery").factory());
@@ -101,20 +133,13 @@ public final class WorkerService implements AutoCloseable {
         deliveriesFile = dataDir.resolve("deliveries.json");
         deliveries = Files.exists(deliveriesFile) ? Json.MAPPER.readValue(Files.readAllBytes(deliveriesFile),
                 new com.fasterxml.jackson.core.type.TypeReference<>() {}) : new LinkedHashMap<>();
-        hourlyDeliveriesFile = dataDir.resolve("hourly-error-deliveries.json");
-        try {
-            HourlyDeliveries saved = Files.exists(hourlyDeliveriesFile)
-                    ? Json.MAPPER.readValue(Files.readAllBytes(hourlyDeliveriesFile), HourlyDeliveries.class)
-                    : new HourlyDeliveries(0, Map.of());
-            if (saved == null || saved.recipients() == null) throw new IOException("小时发送记录格式异常");
-            hourlyDeliveries = saved;
-        } catch (IOException e) {
-            jobs.log("error", "小时异常监控的投递记录无法读取，小时推送已暂停。");
-        }
+        hourlyErrors = new HourlyMonitor(dataDir, HourlyKind.ERROR);
+        hourlyPending = new HourlyMonitor(dataDir, HourlyKind.PENDING);
     }
     public void startScheduler() {
         scheduler.scheduleWithFixedDelay(this::scheduledTick, 5, 30, TimeUnit.SECONDS);
-        hourlyScheduler.scheduleWithFixedDelay(() -> hourlyErrorTick(Instant.now()), 5, 15, TimeUnit.SECONDS);
+        hourlyErrors.scheduleNext();
+        hourlyPending.scheduleNext();
         discoveryScheduler.scheduleWithFixedDelay(() -> {
             try { directory.poll(configs.snapshot().telegramBots, message -> jobs.log("info", message)); }
             catch (Exception e) { jobs.log("warn", "Telegram 接收会话登记失败：" + JobManager.safeError(e)); }
@@ -141,32 +166,53 @@ public final class WorkerService implements AutoCloseable {
     }
     static Map<String,Object> response(ReportService.Report report) {
         Map<String,Object> result = new LinkedHashMap<>();
+        boolean workflowPricing = report.amountEstimate() != null;
         result.put("text", report.text()); result.put("startDate", report.startDate()); result.put("endDate", report.endDate());
         result.put("days", report.daily().stream().map(d -> {
             Map<String,Object> day = new LinkedHashMap<>();
             day.put("date", d.date); day.put("count", d.totalCount);
-            day.put("fee", report.amountsEnabled() && d.missingFeeCount == 0 ? d.totalFee : null);
+            var estimate = report.dailyAmountEstimates().get(d.date);
+            day.put("fee", completeAmount(report.amountsEnabled(), d.totalFee, d.missingFeeCount, estimate));
+            if (estimate != null) day.put("amountEstimate", estimate);
             day.put("missingFeeCount", d.missingFeeCount);
             return day;
         }).toList());
         result.put("channels", rankings(report.channels(), report.amountsEnabled())); result.put("workflows", rankings(report.workflows(), report.amountsEnabled()));
         result.put("totalCount", report.daily().stream().mapToLong(d -> d.totalCount).sum());
-        result.put("totalFee", report.amountsEnabled() && report.missingFeeCount() == 0 ? report.daily().stream().map(d -> d.totalFee).reduce(BigDecimal.ZERO, BigDecimal::add) : null);
-        result.put("latestCount", report.daily().getFirst().totalCount);
-        result.put("latestFee", report.amountsEnabled() && report.daily().getFirst().missingFeeCount == 0 ? report.daily().getFirst().totalFee : null);
-        result.put("feeComplete", report.amountsEnabled() && report.missingFeeCount() == 0);
-        result.put("latestFeeComplete", report.amountsEnabled() && report.daily().getFirst().missingFeeCount == 0);
+        var latest = report.daily().getFirst();
+        var latestEstimate = report.dailyAmountEstimates().get(latest.date);
+        var totalFee = completeAmount(report.amountsEnabled(),
+                report.daily().stream().map(d -> d.totalFee).reduce(BigDecimal.ZERO, BigDecimal::add),
+                report.missingFeeCount(), report.amountEstimate());
+        var latestFee = completeAmount(report.amountsEnabled(), latest.totalFee, latest.missingFeeCount, latestEstimate);
+        result.put("totalFee", totalFee);
+        result.put("latestCount", latest.totalCount);
+        result.put("latestFee", latestFee);
+        result.put("feeComplete", totalFee != null);
+        result.put("latestFeeComplete", latestFee != null);
         result.put("amountsEnabled", report.amountsEnabled());
-        result.put("amountSource", report.amountsEnabled() ? "task_type_price" : "disabled");
+        result.put("amountSource", workflowPricing ? WorkflowPricing.AMOUNT_SOURCE : report.amountsEnabled() ? "task_type_price" : "disabled");
+        if (workflowPricing) {
+            result.put("amountEstimate", report.amountEstimate());
+            result.put("latestAmountEstimate", latestEstimate);
+            result.put("amountCurrency", WorkflowPricing.CURRENCY);
+            result.put("amountPriceDate", report.amountPriceDate());
+        }
         result.put("missingFeeCount", report.missingFeeCount());
         result.put("channelsBy", report.channelsBy());
         return result;
+    }
+    private static BigDecimal completeAmount(boolean amountsEnabled, BigDecimal fee, long missingFeeCount,
+                                             WorkflowPricing.Estimate estimate) {
+        if (estimate != null) return estimate.exactFee();
+        return amountsEnabled && missingFeeCount == 0 ? fee : null;
     }
     private static List<Map<String,Object>> rankings(List<ReportService.Ranking> rows, boolean amountsEnabled) {
         return rows.stream().map(r -> {
             Map<String,Object> row = new LinkedHashMap<>();
             row.put("key", r.name()); row.put("name", r.name()); row.put("count", r.count());
-            row.put("fee", amountsEnabled && r.missingFeeCount() == 0 ? r.fee() : null);
+            row.put("fee", completeAmount(amountsEnabled, r.fee(), r.missingFeeCount(), r.amountEstimate()));
+            if (r.amountEstimate() != null) row.put("amountEstimate", r.amountEstimate());
             row.put("share", r.percent()); row.put("missingFeeCount", r.missingFeeCount());
             return row;
         }).toList();
@@ -267,26 +313,45 @@ public final class WorkerService implements AutoCloseable {
         JsonNode includeAi = input.path("includeAi");
         if (input.size() > 1 || (input.size() == 1 && !includeAi.isBoolean()))
             throw new IllegalArgumentException("预览请求只能包含布尔值 includeAi。");
-        if (!hourlyPreviewRequests.tryAcquire()) throw new IllegalStateException("正在生成小时错误预览，请稍后再试。");
+        return previewHourly(hourlyErrors, includeAi.asBoolean(false));
+    }
+    public Map<String,Object> previewHourlyPending(JsonNode input) throws Exception {
+        if (input == null || !input.isObject() || !input.isEmpty())
+            throw new IllegalArgumentException("小时 Pending 预览请求应为空 JSON 对象。");
+        return previewHourly(hourlyPending, false);
+    }
+    private Map<String,Object> previewHourly(HourlyMonitor monitor, boolean includeAi) throws Exception {
+        if (!monitor.previewRequests.tryAcquire())
+            throw new IllegalStateException("正在生成" + monitor.kind.summaryName + "预览，请稍后再试。");
         try {
             AppConfig config = configs.snapshot();
             ZonedDateTime end = hourlyWindowEnd(Instant.now());
-            var report = loadHourlyErrorReport(config, end);
-            String text = includeAi.asBoolean(false) ? hourlyReportText(config, report) : report.text();
+            HourlyReportContent report = loadHourlyReport(monitor.kind, config, end, includeAi);
             String id = UUID.randomUUID().toString();
             Instant now = Instant.now();
-            synchronized (hourlyPreviews) {
-                hourlyPreviews.values().removeIf(preview -> !now.isBefore(preview.expiresAt()));
-                if (hourlyPreviews.size() >= MAX_HOURLY_PREVIEWS) hourlyPreviews.remove(hourlyPreviews.keySet().iterator().next());
-                hourlyPreviews.put(id, new HourlyPreview(now.plus(HOURLY_PREVIEW_TTL), text, new HashSet<>()));
+            synchronized (monitor.previews) {
+                monitor.previews.values().removeIf(preview -> !now.isBefore(preview.expiresAt()));
+                if (monitor.previews.size() >= MAX_HOURLY_PREVIEWS)
+                    monitor.previews.remove(monitor.previews.keySet().iterator().next());
+                monitor.previews.put(id, new HourlyPreview(now.plus(HOURLY_PREVIEW_TTL), report.text(), new HashSet<>()));
             }
-            return Map.of("id", id, "text", text, "failureCount", report.failureCount(),
+            if (monitor.kind == HourlyKind.PENDING) {
+                return Map.of("id", id, "text", report.text(), monitor.kind.countField, report.count(),
+                        "asOf", report.asOf().atZone(HourlyErrorReport.SHANGHAI).toOffsetDateTime().toString());
+            }
+            return Map.of("id", id, "text", report.text(), monitor.kind.countField, report.count(),
                     "windowStart", end.minusHours(1).toOffsetDateTime().toString(), "windowEnd", end.toOffsetDateTime().toString());
         } finally {
-            hourlyPreviewRequests.release();
+            monitor.previewRequests.release();
         }
     }
     public Map<String,Object> sendHourlyErrorTest(JsonNode input) throws IOException {
+        return sendHourlyTest(hourlyErrors, input);
+    }
+    public Map<String,Object> sendHourlyPendingTest(JsonNode input) throws IOException {
+        return sendHourlyTest(hourlyPending, input);
+    }
+    private Map<String,Object> sendHourlyTest(HourlyMonitor monitor, JsonNode input) throws IOException {
         if (input == null || !input.isObject() || input.size() != 2)
             throw new IllegalArgumentException("请提供有效的预览和接收目标。");
         String previewId = input.path("previewId").textValue();
@@ -295,83 +360,202 @@ public final class WorkerService implements AutoCloseable {
                 || !previewId.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
                 || !targetId.matches("[0-9a-f]{64}"))
             throw new IllegalArgumentException("请提供有效的预览和接收目标。");
-        if (!hourlyTestDeliveries.tryAcquire()) throw new IllegalStateException("正在试发小时错误汇总，请稍后再试。");
+        if (!monitor.testDeliveries.tryAcquire())
+            throw new IllegalStateException("正在试发" + monitor.kind.summaryName + "汇总，请稍后再试。");
         try {
             DeliveryTarget target = targets(configs.snapshot()).stream().filter(item -> hourlyTargetId(item).equals(targetId)).findFirst()
                     .orElseThrow(() -> new IllegalStateException("接收目标已失效，请刷新接收目标列表。"));
             String text;
-            synchronized (hourlyPreviews) {
+            synchronized (monitor.previews) {
                 Instant now = Instant.now();
-                hourlyPreviews.values().removeIf(preview -> !now.isBefore(preview.expiresAt()));
-                HourlyPreview preview = hourlyPreviews.get(previewId);
-                if (preview == null) throw new IllegalStateException("小时错误预览不存在或已过期，请重新生成。");
+                monitor.previews.values().removeIf(preview -> !now.isBefore(preview.expiresAt()));
+                HourlyPreview preview = monitor.previews.get(previewId);
+                if (preview == null)
+                    throw new IllegalStateException(monitor.kind.summaryName + "预览不存在或已过期，请重新生成。");
                 // Reserve before calling Telegram because a failed request may already have reached the recipient.
                 if (!preview.attemptedTargets().add(targetId))
                     throw new IllegalStateException("此预览已向该目标尝试发送，请先核对 Telegram 聊天记录。");
                 text = preview.text();
             }
-            String label = "小时错误监控试发 · " + target.bot().name + " → " + target.config().telegramChatId;
+            String label = monitor.kind.testName + "试发 · " + target.bot().name + " → " + target.config().telegramChatId;
             try {
-                Map<String,Object> result = telegram.sendReport(target.config(), "【小时错误监控 · 试发】\n\n" + text);
+                Map<String,Object> result = telegram.sendHourlyReport(target.config(), "【" + monitor.kind.testName + " · 试发】\n\n" + text);
                 jobs.log("info", label + " 已发送");
-                return Map.of("message", "小时错误汇总已试发至 Telegram。", "count", result.get("count"));
+                return Map.of("message", monitor.kind.summaryName + "汇总已试发至 Telegram。", "count", result.get("count"));
             } catch (IOException e) {
                 jobs.log("error", label + " 试发失败或待确认：" + JobManager.safeError(e));
                 throw e;
             }
         } finally {
-            hourlyTestDeliveries.release();
+            monitor.testDeliveries.release();
         }
     }
     private static ZonedDateTime hourlyWindowEnd(Instant now) {
         return now.atZone(HourlyErrorReport.SHANGHAI).truncatedTo(ChronoUnit.HOURS);
     }
-    private HourlyErrorReport.Report loadHourlyErrorReport(AppConfig config, ZonedDateTime end) throws Exception {
+    private static Instant nextHourlyBoundaryAfter(Instant now) {
+        return hourlyWindowEnd(now).plusHours(1).toInstant();
+    }
+    private HourlyReportContent loadHourlyReport(HourlyKind kind, AppConfig config, ZonedDateTime end, boolean includeAi) throws Exception {
+        if (kind == HourlyKind.PENDING) {
+            long count = hourlyTasks.pendingTaskCount(config);
+            Instant asOf = Instant.now();
+            var report = HourlyPendingReport.build(asOf, count);
+            return new HourlyReportContent(report.text(), report.pendingCount(), asOf);
+        }
         ZonedDateTime start = end.minusHours(1);
-        return HourlyErrorReport.build(config, start, end, hourlyTasks.failedTasks(config, start, end));
+        var report = HourlyErrorReport.build(config, start, end, hourlyTasks.failedTasks(config, start, end));
+        return new HourlyReportContent(includeAi ? hourlyReportText(config, report) : report.text(), report.failureCount(), Instant.now());
     }
     void hourlyErrorTick(Instant now) {
-        try {
-            AppConfig config = configs.snapshot();
-            if (!config.hourlyErrorEnabled || hourlyDeliveries == null) return;
-            ZoneId zone = HourlyErrorReport.SHANGHAI;
-            ZonedDateTime end = hourlyWindowEnd(now);
-            long windowEnd = end.toEpochSecond();
-            if (windowEnd < hourlyDeliveries.windowEnd()) return;
-            Map<String,String> attempted = windowEnd == hourlyDeliveries.windowEnd() ? hourlyDeliveries.recipients() : Map.of();
-            List<DeliveryTarget> due = targets(config).stream()
-                    .filter(target -> !attempted.containsKey(recipientKey(target.config(), zone.getId())))
-                    .toList();
-            if (due.isEmpty()) return;
+        hourlyErrors.tick(now);
+    }
+    void hourlyPendingTick(Instant now) {
+        hourlyPending.tick(now);
+    }
+    private static String hourlyRecipientKey(DeliveryTarget target) {
+        return recipientKey(target.config(), HourlyErrorReport.SHANGHAI.getId());
+    }
 
-            if (hourlyWindow == null || !hourlyWindow.end.equals(end)) hourlyWindow = new HourlyWindow(end);
-            if (hourlyWindow.text == null) {
-                if (hourlyWindow.attempts >= 3 || now.isBefore(hourlyWindow.retryAt)) return;
-                hourlyWindow.attempts++;
-                hourlyWindow.retryAt = now.plusSeconds(300);
-                ZonedDateTime start = end.minusHours(1);
+    private final class HourlyMonitor {
+        final HourlyKind kind;
+        final Map<String,HourlyPreview> previews = new LinkedHashMap<>();
+        final Semaphore previewRequests = new Semaphore(2);
+        final Semaphore testDeliveries = new Semaphore(2);
+        private final Path deliveryFile;
+        private final ScheduledExecutorService executor;
+        private HourlyDeliveries ledger;
+        private Instant nextBoundary;
+        private HourlyWindow activeWindow;
+
+        HourlyMonitor(Path dataDir, HourlyKind kind) {
+            this.kind = kind;
+            deliveryFile = dataDir.resolve("hourly-" + kind.key + "-deliveries.json");
+            executor = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("hourly-" + kind.key + "-scheduler").factory());
+            try {
+                HourlyDeliveries saved = Files.exists(deliveryFile)
+                        ? Json.MAPPER.readValue(Files.readAllBytes(deliveryFile), HourlyDeliveries.class)
+                        : new HourlyDeliveries(0, Map.of());
+                if (saved == null || saved.recipients() == null) throw new IOException("小时发送记录格式异常");
+                ledger = saved;
+            } catch (IOException e) {
+                jobs.log("error", kind.logName + "的投递记录无法读取，小时推送已暂停。");
+            }
+        }
+
+        void scheduleNext() {
+            if (executor.isShutdown()) return;
+            Instant now = Instant.now();
+            if (nextBoundary == null) nextBoundary = nextHourlyBoundaryAfter(now);
+            Instant nextTick = nextBoundary;
+            if (activeWindow != null && activeWindow.retryAt.isBefore(nextTick)) nextTick = activeWindow.retryAt;
+            try {
+                executor.schedule(() -> {
+                    try { tick(Instant.now()); }
+                    finally { scheduleNext(); }
+                }, Math.max(0, Duration.between(now, nextTick).toNanos()), TimeUnit.NANOSECONDS);
+            } catch (RejectedExecutionException e) {
+                if (!executor.isShutdown()) throw e;
+            }
+        }
+
+        void tick(Instant now) {
+            if (nextBoundary == null) {
+                nextBoundary = nextHourlyBoundaryAfter(now);
+                return;
+            }
+            try {
+                if (!now.isBefore(nextBoundary)) {
+                    Instant boundary = nextBoundary;
+                    nextBoundary = nextHourlyBoundaryAfter(now);
+                    // Only an observed :00 can start a run. Late arrivals and restarts wait for the next one.
+                    activeWindow = now.isAfter(boundary.plus(HOURLY_TRIGGER_TOLERANCE)) ? null : openWindow(boundary);
+                }
+                HourlyWindow window = activeWindow;
+                if (window == null || now.isBefore(window.retryAt)) return;
+                if (kind.revision(configs) != window.scheduleRevision) {
+                    activeWindow = null;
+                    return;
+                }
+
+                window.attempts++;
+                String text;
                 try {
-                    var report = loadHourlyErrorReport(config, end);
-                    hourlyWindow.text = hourlyReportText(config, report);
+                    text = loadHourlyReport(kind, window.sourceConfig, window.end, true).text();
                 } catch (InterruptedException e) {
+                    activeWindow = null;
                     Thread.currentThread().interrupt();
                     return;
                 } catch (Exception e) {
                     String reason = JobManager.safeError(e);
-                    jobs.log("error", "小时异常统计读取失败（第 " + hourlyWindow.attempts + "/3 次）：" + reason);
-                    if (hourlyWindow.attempts < 3) return;
-                    hourlyWindow.text = HourlyErrorReport.unavailable(start, end, redactSecrets(reason));
+                    jobs.log("error", kind.logName + "统计读取失败（第 " + window.attempts + "/3 次）：" + reason);
+                    if (window.attempts < 3) {
+                        window.retryAt = now.plus(HOURLY_RETRY_DELAY);
+                        return;
+                    }
+                    String safeReason = redactSecrets(reason);
+                    text = kind == HourlyKind.ERROR ? HourlyErrorReport.unavailable(window.end.minusHours(1), window.end, safeReason)
+                            : HourlyPendingReport.unavailable(Instant.now(), safeReason);
                 }
+                activeWindow = null;
+                AppConfig deliveryConfig = configs.snapshot();
+                if (!kind.enabled(deliveryConfig)) return;
+                for (DeliveryTarget target : targets(deliveryConfig)) {
+                    if (Thread.currentThread().isInterrupted() || kind.revision(configs) != window.scheduleRevision) return;
+                    String recipient = hourlyRecipientKey(target);
+                    if (window.recipients.contains(recipient)) deliver(target, window.end.toEpochSecond(), recipient, text);
+                }
+            } catch (IOException e) {
+                activeWindow = null;
+                jobs.log("error", kind.logName + "无法保存投递记录：" + JobManager.safeError(e));
+            } catch (RuntimeException e) {
+                activeWindow = null;
+                jobs.log("error", kind.logName + "执行失败：" + JobManager.safeError(e));
             }
-            for (DeliveryTarget target : due) {
-                if (Thread.currentThread().isInterrupted()) return;
-                deliverHourly(target, windowEnd, recipientKey(target.config(), zone.getId()), hourlyWindow.text);
-            }
-        } catch (IOException e) {
-            jobs.log("error", "小时异常监控无法保存投递记录：" + JobManager.safeError(e));
-        } catch (RuntimeException e) {
-            jobs.log("error", "小时异常监控执行失败：" + JobManager.safeError(e));
         }
+
+        private HourlyWindow openWindow(Instant boundary) {
+            AppConfig config;
+            long revision;
+            synchronized (configs) {
+                config = configs.snapshot();
+                revision = kind.revision(configs);
+            }
+            long windowEnd = boundary.getEpochSecond();
+            if (!kind.enabled(config) || ledger == null || windowEnd < ledger.windowEnd()) return null;
+            Set<String> attempted = windowEnd == ledger.windowEnd() ? ledger.recipients().keySet() : Set.of();
+            Set<String> recipients = new HashSet<>();
+            for (DeliveryTarget target : targets(config)) {
+                String recipient = hourlyRecipientKey(target);
+                if (!attempted.contains(recipient)) recipients.add(recipient);
+            }
+            return recipients.isEmpty() ? null : new HourlyWindow(boundary.atZone(HourlyErrorReport.SHANGHAI), config, recipients, revision);
+        }
+
+        private void deliver(DeliveryTarget target, long windowEnd, String key, String text) throws IOException {
+            String logLabel = kind.logName + " · " + target.bot().name + " → " + target.config().telegramChatId;
+            saveDelivery(windowEnd, key, "sending");
+            try {
+                telegram.sendHourlyReport(target.config(), text);
+            } catch (Exception e) {
+                jobs.log("error", logLabel + " 投递失败或待确认：" + JobManager.safeError(e));
+                if (!Thread.currentThread().isInterrupted()) saveDelivery(windowEnd, key, "needs_review");
+                return;
+            }
+            saveDelivery(windowEnd, key, "sent");
+            jobs.log("info", logLabel + " 已发送");
+        }
+
+        private void saveDelivery(long windowEnd, String key, String status) throws IOException {
+            Map<String,String> recipients = new LinkedHashMap<>();
+            if (windowEnd == ledger.windowEnd()) recipients.putAll(ledger.recipients());
+            recipients.put(key, status);
+            HourlyDeliveries next = new HourlyDeliveries(windowEnd, recipients);
+            FilesSupport.writeJson(deliveryFile, next);
+            ledger = next;
+        }
+
+        void shutdown() { executor.shutdownNow(); }
     }
     private String hourlyReportText(AppConfig config, HourlyErrorReport.Report report) {
         if (report.failureCount() == 0 || !config.llmEnabled || config.llmApiKey.isBlank()) return report.text();
@@ -384,27 +568,6 @@ public final class WorkerService implements AutoCloseable {
             jobs.log("warn", "小时异常监控的 AI 排查建议生成失败，已保留原始统计。");
         }
         return report.text();
-    }
-    private void deliverHourly(DeliveryTarget target, long windowEnd, String key, String text) throws IOException {
-        String logLabel = "小时异常监控 · " + target.bot().name + " → " + target.config().telegramChatId;
-        saveHourlyDelivery(windowEnd, key, "sending");
-        try {
-            telegram.sendReport(target.config(), text);
-        } catch (Exception e) {
-            jobs.log("error", logLabel + " 投递失败或待确认：" + JobManager.safeError(e));
-            if (!Thread.currentThread().isInterrupted()) saveHourlyDelivery(windowEnd, key, "needs_review");
-            return;
-        }
-        saveHourlyDelivery(windowEnd, key, "sent");
-        jobs.log("info", logLabel + " 已发送");
-    }
-    private void saveHourlyDelivery(long windowEnd, String key, String status) throws IOException {
-        Map<String,String> recipients = new LinkedHashMap<>();
-        if (windowEnd == hourlyDeliveries.windowEnd()) recipients.putAll(hourlyDeliveries.recipients());
-        recipients.put(key, status);
-        HourlyDeliveries next = new HourlyDeliveries(windowEnd, recipients);
-        FilesSupport.writeJson(hourlyDeliveriesFile, next);
-        hourlyDeliveries = next;
     }
     private void scheduledTick() {
         try {
@@ -510,6 +673,9 @@ public final class WorkerService implements AutoCloseable {
                     Map<String,Object> metrics = new LinkedHashMap<>();
                     Map<String,Object> base = response(report);
                     for (String field : List.of("startDate", "endDate", "days", "totalCount", "totalFee", "latestCount", "latestFee", "amountsEnabled", "amountSource", "feeComplete", "latestFeeComplete", "missingFeeCount", "channelsBy")) metrics.put(field, base.get(field));
+                    for (String field : List.of("amountEstimate", "latestAmountEstimate", "amountCurrency", "amountPriceDate")) {
+                        if (base.containsKey(field)) metrics.put(field, base.get(field));
+                    }
                     metrics.put("timezone", config.timezone);
                     metrics.put("channelsTop10", rankings(report.channels().stream().limit(10).toList(), report.amountsEnabled()));
                     metrics.put("workflowsTop10", rankings(report.workflows().stream().limit(10).toList(), report.amountsEnabled()));
@@ -733,7 +899,7 @@ public final class WorkerService implements AutoCloseable {
     @Override public void close() {
         aiTasks.values().forEach(task -> task.stop("cancelled", "服务已停止，AI 总结已取消。"));
         aiDeadlines.shutdownNow(); aiThreads.shutdownNow();
-        discoveryScheduler.shutdownNow(); hourlyScheduler.shutdownNow(); scheduler.shutdownNow(); jobs.close();
+        discoveryScheduler.shutdownNow(); hourlyErrors.shutdown(); hourlyPending.shutdown(); scheduler.shutdownNow(); jobs.close();
     }
     public static final class MissingCacheException extends IOException { public MissingCacheException(String message) { super(message); } }
 }

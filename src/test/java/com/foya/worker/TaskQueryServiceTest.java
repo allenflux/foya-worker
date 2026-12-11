@@ -117,6 +117,42 @@ class TaskQueryServiceTest {
         assertThrows(java.io.IOException.class, () -> new TaskQueryService().failedTasks(config, start, start.plusHours(1)));
     }
 
+    @Test void currentPendingUsesTheUnboundedStatusZeroTotalFromOneSmallRequest() throws Exception {
+        List<Map<String, String>> requests = new CopyOnWriteArrayList<>();
+        serve(query -> {
+            requests.add(query);
+            return "{\"data\":{\"pagination\":{\"totalCount\":1732885,\"hasMore\":true},\"tasks\":["
+                    + "{\"uuid\":\"old-task\",\"status\":0,\"created_at\":\"2025-01-01T00:00:00\"}]}}";
+        });
+        assertEquals(1732885L, new TaskQueryService().pendingTaskCount(config));
+        assertEquals(List.of(Map.of("status", "0", "page", "1", "page_size", "1")), requests);
+    }
+
+    @Test void currentPendingRejectsUnverifiableScopeOrCount() throws Exception {
+        var response = new java.util.concurrent.atomic.AtomicReference<String>();
+        serve(query -> response.get());
+        var client = new TaskQueryService();
+        for (String invalid : List.of(
+                "{\"total_count\":1,\"tasks\":[{\"taskStatus\":1}]}",
+                "{\"total_count\":1,\"tasks\":[{\"status\":0,\"task_status\":1}]}",
+                "{\"total_count\":1,\"tasks\":[{}]}",
+                "{\"total_count\":0,\"tasks\":[{\"status\":0}]}",
+                "{\"total_count\":4,\"tasks\":[]}",
+                "{\"total_count\":4,\"has_more\":false,\"tasks\":[{\"status\":0}]}",
+                "{\"total_count\":4,\"tasks\":[{\"status\":0},{\"status\":0}]}",
+                "{\"has_more\":true,\"tasks\":[{\"status\":0}]}",
+                "{\"tasks\":[]}")) {
+            response.set(invalid);
+            assertThrows(java.io.IOException.class, () -> client.pendingTaskCount(config), invalid);
+        }
+        response.set("{\"total_count\":0,\"tasks\":[]}");
+        assertEquals(0, client.pendingTaskCount(config));
+        response.set("{\"has_more\":false,\"tasks\":[]}");
+        assertEquals(0, client.pendingTaskCount(config));
+        response.set("{\"has_more\":false,\"tasks\":[{\"task_status\":0}]}");
+        assertEquals(1, client.pendingTaskCount(config));
+    }
+
     @Test void transportDiagnosticsIdentifyObservedStagesWithoutExposingProviderDetails() {
         String upstreamDetail = "https://private-p0.example.test/"
                 + "?auth=private-value";

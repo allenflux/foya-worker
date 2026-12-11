@@ -38,15 +38,15 @@ class HourlyErrorReportTest {
         assertTrue(report.contains("失败总数: 8 / 错误签名数: 7"));
         assertTrue(report.contains("【按错误类型】\nffprobe 处理音频/视频失败: 3\nHTTP 连接被拒绝: 2\nHTTP 连接超时: 2\n重试次数达上限: 1"));
         assertTrue(report.contains("【按 task_type】\ngenerate_subtitle_render: 7\nvideo_remove_watermark_bernini: 1"));
-        String samples = report.split("UUID / task_type / Workflow name / 错误类型 / 错误详情\n", 2)[1];
-        assertEquals(5, samples.lines().count());
-        assertTrue(samples.startsWith(UUID + " / " + SUBTITLE + " / 未提供名称 / ffprobe 处理音频/视频失败 / RuntimeError: ffprobe"));
+        String samples = sampleSection(report);
+        assertEquals(5, sampleUuids(report).size());
+        assertTrue(samples.contains(UUID + " / " + SUBTITLE + " / 未提供名称 / ffprobe 处理音频/视频失败\n错误原文（脱敏）\nRuntimeError: ffprobe"));
         assertTrue(samples.contains("2 / " + SUBTITLE + " / 未提供名称 / HTTP 连接被拒绝"));
         assertTrue(samples.contains("4 / " + SUBTITLE + " / 未提供名称 / HTTP 连接超时"));
         assertTrue(samples.contains("6 / video_remove_watermark_bernini / 未提供名称 / 重试次数达上限"));
     }
 
-    @Test void masksCredentialsLinksPayloadAndFramesInSamples(@TempDir Path directory) throws Exception {
+    @Test void preservesDiagnosticFramesWhileMaskingCredentialsLinksAndPayload(@TempDir Path directory) throws Exception {
         AppConfig config = new AppConfig();
         Path keyFile = Files.writeString(directory.resolve("p0-key.txt"), "private-file-api-key");
         config.p0ApiKeyFile = keyFile.toString();
@@ -56,15 +56,19 @@ class HourlyErrorReportTest {
         ObjectNode row = row(UUID, SUBTITLE).put("prompt", "private-task-prompt");
         row.putObject("error").put("message", """
                 Traceback (most recent call last):
-                  File "private-file-name", line 12, in run
+                  File "runner.py", line 12, in run
                 RuntimeError: ffprobe https://private-file.test/signed?sig=private-link-signature private-file-api-key 123:private-configured-bot-token
                 Authorization: Bearer private-bearer-token
                 Cookie: one=private-cookie-one; two=private-cookie-two
-                payload: private-request-payload
-                """).put("stack", "private-stack-object");
+                payload:
+                {
+                  "input": "private-request-payload"
+                }
+                """).put("stack", "at app.Worker.run(Worker.java:42)").put("output", "private-task-output");
 
         String report = build(config, List.of(row));
-        assertTrue(report.contains(UUID + " / " + SUBTITLE + " / 未提供名称 / ffprobe 处理音频/视频失败 / RuntimeError: ffprobe [链接已隐藏]"));
+        assertTrue(report.contains("Traceback (most recent call last):\n  File \"runner.py\", line 12, in run\nRuntimeError: ffprobe [链接已隐藏]"));
+        assertTrue(report.contains("at app.Worker.run(Worker.java:42)"));
         assertFalse(report.contains("private-"), report);
     }
 
@@ -79,7 +83,35 @@ class HourlyErrorReportTest {
         assertTrue(report.contains("失败总数: 3 / 错误签名数: 1"));
         assertEquals(List.of("1", UUID), sampleUuids(report));
         assertTrue(report.contains(UUID + " / " + SUBTITLE + " / 未提供名称 / 未提供错误详情"));
+        assertTrue(report.contains("错误码：PROVIDER_ERROR\n错误原文（脱敏）\n未提供错误详情"));
         assertTrue(report.contains("用完整 UUID 在「单条查询」打开任务详情。"));
+    }
+
+    @Test void keepsJsonErrorOriginalAndCodeSeparate() {
+        String original = "{\"message\": \"重试次数已达上限(50)\"}";
+        ObjectNode detail = row(UUID, "video_remove_watermark_bernini").put("error", original).put("error_code", "FAILED");
+        ObjectNode statusOnly = row("status-only", SUBTITLE).put("error_code", "FAILED");
+        String report = build(new AppConfig(), List.of(detail, statusOnly));
+
+        assertTrue(report.contains("失败总数: 2 / 错误签名数: 1"));
+        assertTrue(report.contains("重试次数达上限: 1"));
+        assertTrue(report.contains("重试次数达上限\n错误码：FAILED\n错误详情：重试次数已达上限(50)\n错误原文（脱敏）\n" + original));
+        assertTrue(report.contains("status-only / " + SUBTITLE + " / 未提供名称 / 未提供错误详情\n"
+                + "错误码：FAILED\n错误原文（脱敏）\nP0 仅返回状态 FAILED"));
+    }
+
+    @Test void skipsStatusAliasesAndMasksSensitiveLeavesInJsonErrorOriginal() {
+        String original = "{\"message\":\"Connection refused\",\"input\":{\"text\":\"private-input-body\"},"
+                + "\"stack\":\"at app.Worker.run(Worker.java:42)\",\"apiKey\":\"private-key\"}";
+        ObjectNode row = row(UUID, SUBTITLE).put("error_message", "FAILED").put("error", original);
+        String report = build(new AppConfig(), List.of(row));
+
+        assertTrue(report.contains("HTTP 连接被拒绝: 1"));
+        assertTrue(report.contains("\"message\":\"Connection refused\""));
+        assertTrue(report.contains("\"stack\":\"at app.Worker.run(Worker.java:42)\""));
+        assertTrue(report.contains("\"input\":\"[已隐藏]\""));
+        assertFalse(report.contains("P0 仅返回状态"));
+        assertFalse(report.contains("private-"));
     }
 
     @Test void samplesHighCountCategoriesThenFillsFromTheMostFrequentRemainingSignatures() {
@@ -102,18 +134,37 @@ class HourlyErrorReportTest {
         assertEquals(List.of(UUID, "refused-common-1", "dns", "tls", "ffprobe-alternative-1"), sampleUuids(report));
     }
 
-    @Test void keepsTheStartAndCauseOfLongErrorsWithoutBreakingSurrogatePairs() {
-        String start = "RuntimeError: ffprobe exited 1: ";
-        String cause = "Invalid data found when processing input";
-        String error = start + "a".repeat(145 - start.length()) + "🧪" + "m".repeat(300)
-                + "🛠" + "b".repeat(72 - cause.length()) + cause;
+    @Test void preservesLongMultilineErrorFromStartToEnd() {
+        String error = "RuntimeError: ffprobe exited 1:\n\n  " + "日志🧪".repeat(1_200)
+                + "\r\n  Final cause: Invalid data found when processing input\n";
         String report = build(new AppConfig(), List.of(row(UUID, SUBTITLE).put("error", error)));
-        String excerpt = report.substring(report.indexOf(start));
-        assertTrue(excerpt.startsWith(start));
-        assertTrue(excerpt.contains("…"));
-        assertTrue(excerpt.endsWith(cause));
-        assertTrue(excerpt.length() <= 220);
-        assertFalse(excerpt.codePoints().anyMatch(codePoint -> codePoint >= 0xD800 && codePoint <= 0xDFFF));
+        assertTrue(report.endsWith("错误原文（脱敏）\n" + error));
+    }
+
+    @Test void rendersSourceTimestampsInBeijingTime() {
+        AppConfig config = new AppConfig();
+        config.timezone = "Asia/Bangkok";
+        ObjectNode row = row(UUID, SUBTITLE).put("created_at", "2026-12-10T03:35:03")
+                .put("updated_at", "2026-12-09T20:36:34Z").put("error", "ffprobe exited 1");
+
+        String report = build(config, List.of(row));
+        assertTrue(report.contains("窗口: 2026-12-10 04:00 ~ 2026-12-10 05:00 (Shanghai)｜北京时间"));
+        assertTrue(report.contains("创建时间 2026-12-10 04:35:03 · 最后更新时间 2026-12-10 04:36:34"));
+    }
+
+    @Test void reportsTotalsWithoutListingHundredsOfGroupsOrErrors() {
+        List<JsonNode> rows = new ArrayList<>();
+        for (int i = 0; i < 200; i++) {
+            rows.add(row("test-" + i, "task_type_" + i).put("workflow_name", "工作流 " + i).put("error", "ffprobe input unreadable " + i));
+        }
+        String report = build(new AppConfig(), rows);
+
+        assertTrue(report.contains("失败总数: 200 / 错误签名数: 200"));
+        assertTrue(report.contains("【错误样本】\n本窗口共 200 条失败，展示 5 条代表样本。"));
+        assertEquals(5, sampleUuids(report).size());
+        assertEquals(2, report.lines().filter(line -> line.equals("其余 190 项: 190")).count());
+        assertFalse(report.contains("task_type_99: 1"));
+        assertFalse(report.contains("工作流 99: 1"));
     }
 
     @Test void classifiesObservedNetworkSymptomsAndIncludesTheirChecks() {
@@ -147,14 +198,15 @@ class HourlyErrorReportTest {
         List<JsonNode> rows = new ArrayList<>(List.of(withExplicit, withNested,
                 row("2", SUBTITLE).put("error", "OSError: no route to host"), row("3", "unknown_type"),
                 row("4", "unsafe_type").put("workflow_name", UUID)));
-        for (int i = 0; i < 30; i++) rows.add(row("test-" + i, "task_type_" + i).put("workflow_name", "工作流 " + i));
+        String preview = build(config, rows);
+        assertTrue(preview.contains("字幕渲染（新版）: 2"));
+        assertTrue(preview.contains("映射工作流: 1"));
+        assertTrue(preview.contains("未提供名称: 1"));
+        assertTrue(preview.contains(UUID + " / " + SUBTITLE + " / 字幕渲染（新版） / ffprobe"));
+        assertTrue(preview.contains("generate_subtitle_render: 3"));
 
+        for (int i = 0; i < 30; i++) rows.add(row("test-" + i, "task_type_" + i).put("workflow_name", "工作流 " + i));
         HourlyErrorReport.Report report = HourlyErrorReport.build(config, START, START.plusHours(1), rows);
-        assertTrue(report.text().contains("字幕渲染（新版）: 2"));
-        assertTrue(report.text().contains("映射工作流: 1"));
-        assertTrue(report.text().contains("未提供名称: 1"));
-        assertTrue(report.text().contains(UUID + " / " + SUBTITLE + " / 字幕渲染（新版） / ffprobe"));
-        assertTrue(report.text().contains("generate_subtitle_render: 3"));
         assertEquals(rows.size(), report.failureCount());
 
         Map<String, Object> metrics = report.metrics();
@@ -182,8 +234,12 @@ class HourlyErrorReportTest {
     }
 
     private static List<String> sampleUuids(String report) {
-        String rows = report.split("UUID / task_type / Workflow name / 错误类型 / 错误详情\n", 2)[1];
-        return rows.lines().map(row -> row.substring(0, row.indexOf(" / "))).toList();
+        return sampleSection(report).lines().filter(row -> row.matches("^[A-Za-z0-9._-]+ / .*$"))
+                .map(row -> row.substring(0, row.indexOf(" / "))).toList();
+    }
+
+    private static String sampleSection(String report) {
+        return report.split("UUID / task_type / Workflow name / 错误类型\n", 2)[1];
     }
 
     private static String build(AppConfig config, List<JsonNode> rows) {

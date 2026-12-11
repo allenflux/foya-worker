@@ -88,6 +88,34 @@ class WebServerTest {
     }
 
     @Test
+    void workflowCatalogCanBeImportedWithoutReturningUnitPrices() throws Exception {
+        String catalog = """
+                {"workflowPriceDate":"2026-12-11","amountsEnabled":true,"workflowPriceRules":{
+                    "fixture-workflow":{"name":"试算工作流","unit":"per_output_second",
+                        "prices":{"480p":"0.312543","720p":"0.45"}}}}
+                """;
+        HttpResponse<String> imported = send(request("/api/mappings").header("X-Requested-With", "foya-admin")
+                .header("Content-Type", "application/json").PUT(HttpRequest.BodyPublishers.ofString(catalog)));
+        assertEquals(200, imported.statusCode(), imported.body());
+        JsonNode summary = Json.MAPPER.readTree(imported.body()).path("workflowPriceSummary");
+        assertEquals(1, summary.path("workflowCount").asInt());
+        assertEquals(2, summary.path("skuCount").asInt());
+        assertEquals("2026-12-11", summary.path("date").asText());
+        assertTrue(worker.configs.snapshot().amountsEnabled);
+        assertEquals(0, new java.math.BigDecimal("0.312543").compareTo(
+                worker.configs.snapshot().workflowPriceRules.get("fixture-workflow").prices().get("480p")));
+        for (var body : List.of(imported.body(), send(request("/api/mappings").GET()).body(),
+                send(request("/api/config").GET()).body())) {
+            assertFalse(body.contains("workflowPriceRules"));
+            assertFalse(body.contains("0.312543"));
+        }
+        HttpResponse<String> invalid = send(request("/api/mappings").header("X-Requested-With", "foya-admin")
+                .header("Content-Type", "application/json").PUT(HttpRequest.BodyPublishers.ofString("{\"workflowPriceDate\":\"2026-02-30\"}")));
+        assertEquals(400, invalid.statusCode());
+        assertEquals("2026-12-11", worker.configs.snapshot().workflowPriceDate);
+    }
+
+    @Test
     void mutationRequiresCustomRequestHeader() throws Exception {
         HttpResponse<String> response = send(request("/api/config")
                 .header("Content-Type", "application/json")

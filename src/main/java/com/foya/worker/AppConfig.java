@@ -1,6 +1,8 @@
 package com.foya.worker;
 
 import java.net.URI;
+import java.time.DateTimeException;
+import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -29,6 +31,7 @@ public class AppConfig {
     public String sendTime = "09:00";
     public boolean scheduleEnabled = false;
     public boolean hourlyErrorEnabled = false;
+    public boolean hourlyPendingEnabled = false;
     public boolean llmEnabled = true;
     public String llmBaseUrl = "https://llm.aiaipool.com/v1";
     public String llmApiKey = "";
@@ -37,6 +40,8 @@ public class AppConfig {
     public Map<String, String> channelNames = new LinkedHashMap<>();
     public Map<String, String> workflowNames = new LinkedHashMap<>();
     public Map<String, java.math.BigDecimal> taskTypePrices = new LinkedHashMap<>();
+    public Map<String, WorkflowPricing.Rule> workflowPriceRules = new LinkedHashMap<>();
+    public String workflowPriceDate = "";
 
     public void validate() {
         try {
@@ -80,6 +85,12 @@ public class AppConfig {
             }
         }
         validatePrices(taskTypePrices);
+        WorkflowPricing.validateRules(workflowPriceRules);
+        if (workflowPriceDate == null || !workflowPriceDate.matches("(?:\\d{4}-\\d{2}-\\d{2})?"))
+            throw new IllegalArgumentException("工作流价目日期应为 YYYY-MM-DD。");
+        try {
+            if (!workflowPriceDate.isEmpty()) LocalDate.parse(workflowPriceDate);
+        } catch (DateTimeException e) { throw new IllegalArgumentException("工作流价目日期应为 YYYY-MM-DD。"); }
         if (!telegramChatId.isBlank() && !telegramChatId.matches("-?\\d+|@[A-Za-z0-9_]{5,}")) throw new IllegalArgumentException("Chat ID 应为数字或 @频道用户名。");
         if (!telegramThreadId.isBlank() && !telegramThreadId.matches("[1-9]\\d{0,9}")) throw new IllegalArgumentException("话题 ID 应为正整数。");
         if (telegramBots == null || telegramBots.size() > 50) throw new IllegalArgumentException("最多可配置 50 个 Telegram 机器人。");
@@ -92,7 +103,7 @@ public class AppConfig {
         boolean readyBot = telegramBots.stream().anyMatch(TelegramBotConfig::ready);
         boolean legacyReady = !telegramBotsExplicitlyConfigured && telegramBots.isEmpty()
                 && telegramBotToken.matches("[0-9]+:[A-Za-z0-9_-]+");
-        if ((scheduleEnabled || hourlyErrorEnabled) && !readyBot && !legacyReady)
+        if ((scheduleEnabled || hourlyErrorEnabled || hourlyPendingEnabled) && !readyBot && !legacyReady)
             throw new IllegalArgumentException("启用定时发送前，请配置至少一个已启用机器人的有效 Token，并启用自动发现聊天或填写 Chat ID。");
     }
 

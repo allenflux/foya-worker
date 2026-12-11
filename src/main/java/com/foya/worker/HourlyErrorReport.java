@@ -1,6 +1,9 @@
 package com.foya.worker;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.node.TextNode;
+import java.io.IOException;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -13,14 +16,18 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.StringJoiner;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 final class HourlyErrorReport {
     static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
     private static final DateTimeFormatter WINDOW_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm").withZone(SHANGHAI);
+    private static final DateTimeFormatter SAMPLE_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss").withZone(SHANGHAI);
     private static final int MAX_SAMPLES = 5;
-    private static final int MAX_SAMPLE_ERROR_LENGTH = 220;
+    private static final int MAX_REPORT_GROUPS = 10;
+    private static final int MAX_ERROR_SUMMARY_LENGTH = 220;
+    private static final int MAX_ERROR_NESTING = 6;
     private static final int MAX_AI_GROUPS = 20;
     private static final String MISSING_UUID = "未提供 UUID";
     private static final String MISSING_TASK_TYPE = "未提供类型";
@@ -32,17 +39,25 @@ final class HourlyErrorReport {
     private static final Pattern TASK_TYPE = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.-]{0,119}");
     private static final Pattern WORKFLOW_NAME = Pattern.compile("[\\p{L}\\p{M}\\p{N} ._·()（）【】-]{1,100}");
     private static final Pattern COMPACT_UUID = Pattern.compile("(?i)(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])");
-    private static final Pattern LINK = Pattern.compile("(?i)\\b(?:[a-z][a-z0-9+.-]*://|data:[a-z]+/[^;,\\s]+[;,])\\S+");
+    private static final Pattern LINK = Pattern.compile("(?i)\\b(?:[a-z][a-z0-9+.-]*://|data:[a-z]+/[^;,\\s]+[;,])[^\\s\"'<>]+");
     private static final Pattern CREDENTIAL = Pattern.compile("(?i)(\\b(?:api[-_ ]?key|[a-z]+[-_ ]?token|token|password|secret|"
             + "authorization|credential)[\"']?\\s*[:=]\\s*)(?:(?:bearer|basic)\\s+)?(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|[^\\s,;&\"'}]+)");
     private static final Pattern AUTH_TOKEN = Pattern.compile("(?i)\\b(?:bearer|basic)\\s+[A-Za-z0-9+/_.~=-]+");
-    private static final Pattern COOKIE = Pattern.compile("(?i)\\b(?:set-cookie|cookie)[\"']?\\s*[:=].*$");
-    private static final Pattern PAYLOAD = Pattern.compile("(?i)\\b(?:payload|prompt|request[-_ ]body|response[-_ ]body)[\"']?\\s*[:=].*$");
+    private static final Pattern COOKIE = Pattern.compile("(?im)\\b(?:set-cookie|cookie)[\"']?[ \\t]*[:=][^\\r\\n]*$");
+    private static final Pattern PAYLOAD = Pattern.compile("(?im)\\b(?:payload|prompt|request[-_ ]body|response[-_ ]body)[\"']?[ \\t]*[:=][^\\r\\n]*+"
+            + "(?:\\R(?:[ \\t]++[^\\r\\n]*+|[{}\\[\\]][ \\t]*+))*+");
+    private static final Pattern PRIVATE_JSON_FIELD = Pattern.compile("(?i)(?:[a-z0-9_-]*(?:api[-_]?key|token|password|secret|credential|authorization|cookie)[a-z0-9_-]*"
+            + "|(?:input|output|payload)(?:[-_]?data)?|(?:[a-z]+[-_]?)?prompt|(?:(?:request|response)[-_]?)?body)");
     private static final Pattern STACK_FRAME = Pattern.compile("(?i)^(?:traceback \\(most recent call last\\)|stack trace:|at\\s+\\S+\\(|"
             + "file\\s+[\"'].*\\bline\\s+\\d+|\\.\\.\\.\\s+\\d+\\s+more)");
     private static final Pattern WHITESPACE = Pattern.compile("[\\p{Cc}\\p{Cf}\\p{Z}]+");
-    private static final String[] MESSAGE_FIELDS = {"error_message", "errorMessage", "error_msg", "errorMsg", "error_detail", "errorDetail", "failure_reason", "failureReason"};
+    private static final List<String> ERROR_FIELDS = List.of("error_message", "errorMessage", "error_msg", "errorMsg",
+            "error_detail", "errorDetail", "error_info", "errorInfo", "failure_reason", "failureReason", "failed_reason", "failedReason",
+            "error", "errors", "exception", "traceback", "stack_trace", "stackTrace", "stderr");
+    private static final List<String> ERROR_OBJECT_FIELDS = List.of("message", "msg", "detail", "details", "description", "reason", "stack", "cause");
     private static final Set<String> EMPTY_ERRORS = Set.of("", "0", "none", "null", "false");
+    private static final Set<String> STATUS_ONLY_ERRORS = Set.of("failed", "failure", "fail", "error", "task_failed", "task failed",
+            "workflow failed", "execution failed", "失败", "任务失败");
     private static final Comparator<Map.Entry<String, Long>> GROUP_ORDER = Map.Entry.<String, Long>comparingByValue()
             .reversed().thenComparing(Map.Entry.comparingByKey());
 
@@ -92,7 +107,9 @@ final class HourlyErrorReport {
 
     record Report(String text, long failureCount, Map<String, Object> metrics) {}
     private record Signature(String code, String message) {}
-    private record Sample(String uuid, String taskType, String workflowName, String errorType, String error) {}
+    private record OriginalError(String text, String description) {}
+    private record Sample(String uuid, String taskType, String workflowName, String errorType,
+                          String times, String errorCode, String description, String error) {}
     private record SampleGroup(Sample sample, long count) {
         SampleGroup merge(SampleGroup next) {
             Sample representative = MISSING_UUID.equals(sample.uuid()) ? next.sample() : sample;
@@ -105,6 +122,7 @@ final class HourlyErrorReport {
 
     static Report build(AppConfig config, ZonedDateTime windowStart, ZonedDateTime windowEnd, List<JsonNode> failures) {
         List<String> secrets = TaskDiagnostics.secrets(config);
+        ZoneId sourceZone = ZoneId.of(config.timezone);
         Map<String, Long> byErrorType = new HashMap<>();
         Map<String, Long> byTaskType = new HashMap<>();
         Map<String, Long> byWorkflowName = new HashMap<>();
@@ -120,8 +138,15 @@ final class HourlyErrorReport {
             if (taskType.isBlank()) taskType = MISSING_TASK_TYPE;
             String workflowName = cleanLine(TaskDiagnostics.workflowName(config, row, rawTaskType), secrets);
             if (workflowName.isBlank()) workflowName = MISSING_WORKFLOW_NAME;
-            String error = cleanError(errorMessage(row), secrets);
-            String code = TaskDiagnostics.errorCode(row, secrets);
+            List<String> messages = errorMessages(row);
+            List<OriginalError> originals = messages.stream().filter(HourlyErrorReport::detailedError)
+                    .map(message -> originalError(message, secrets)).distinct().toList();
+            String original = originals.stream().map(OriginalError::text).filter(text -> !text.isBlank()).collect(Collectors.joining("\n"));
+            String error = originals.stream().map(value -> value.description().isBlank() ? normalizeError(value.text()) : value.description())
+                    .filter(text -> !text.isBlank()).distinct().collect(Collectors.joining(" "));
+            String description = originals.stream().map(OriginalError::description).filter(text -> !text.isBlank()).distinct().collect(Collectors.joining(" · "));
+            String rawCode = TaskDiagnostics.errorCode(row, secrets);
+            String code = statusOnly(rawCode) ? "" : rawCode;
             ErrorType errorType = classify(code, error);
             String normalized = MEMORY_ADDRESS.matcher(UUID.matcher(error.toLowerCase(Locale.ROOT)).replaceAll("[uuid]")).replaceAll("[address]");
             Signature signature = new Signature(code.toLowerCase(Locale.ROOT), normalized);
@@ -133,9 +158,13 @@ final class HourlyErrorReport {
             String aiWorkflowName = aggregateLabel(workflowName, uuid, WORKFLOW_NAME, MISSING_WORKFLOW_NAME, "其他工作流名称");
             aiWorkflowNames.merge(aiWorkflowName, 1L, Long::sum);
             aiPairs.merge(new ErrorAndTaskType(errorType.label, aiTaskType), 1L, Long::sum);
-            String detail = error.isBlank() ? code : error;
-            if (detail.isBlank()) detail = ErrorType.NO_DETAIL.label;
-            Sample sample = new Sample(uuid, taskType, workflowName, errorType.label, shorten(detail, MAX_SAMPLE_ERROR_LENGTH));
+            String detail = original;
+            if (detail.isBlank()) {
+                String state = messages.stream().filter(HourlyErrorReport::statusOnly).findFirst().orElse(statusOnly(rawCode) ? rawCode : "");
+                detail = state.isBlank() ? ErrorType.NO_DETAIL.label : "P0 仅返回状态 " + redactErrorText(state.strip(), secrets);
+            }
+            Sample sample = new Sample(uuid, taskType, workflowName, errorType.label, sampleTimes(row, sourceZone),
+                    rawCode, shorten(description, MAX_ERROR_SUMMARY_LENGTH), detail);
             representatives.merge(signature, new SampleGroup(sample, 1L), SampleGroup::merge);
         }
 
@@ -145,19 +174,24 @@ final class HourlyErrorReport {
                 .append("失败总数: ").append(failures.size()).append(" / 错误签名数: ").append(distinctErrors);
         if (failures.isEmpty()) report.append("\n\n该窗口没有失败任务。");
         else {
-            appendGroups(report, "按错误类型", byErrorType);
-            appendGroups(report, "按 task_type", byTaskType);
-            appendGroups(report, "按 Workflow name", byWorkflowName);
+            appendGroups(report, "按错误类型", byErrorType, byErrorType.size());
+            appendGroups(report, "按 task_type", byTaskType, MAX_REPORT_GROUPS);
+            appendGroups(report, "按 Workflow name", byWorkflowName, MAX_REPORT_GROUPS);
             appendTroubleshooting(report, byErrorType);
             List<Sample> samples = selectSamples(representatives, byErrorType);
-            report.append("\n\n【错误样本】");
+            report.append("\n\n【错误样本】\n本窗口共 ").append(failures.size()).append(" 条失败，展示 ")
+                    .append(samples.size()).append(" 条代表样本。");
             if (samples.stream().anyMatch(sample -> !MISSING_UUID.equals(sample.uuid())))
                 report.append("\n用完整 UUID 在「单条查询」打开任务详情。");
-            report.append("\nUUID / task_type / Workflow name / 错误类型 / 错误详情");
+            report.append("\nUUID / task_type / Workflow name / 错误类型");
             for (Sample sample : samples) {
-                report.append('\n').append(sample.uuid()).append(" / ").append(sample.taskType().replace(" / ", " ／ "))
+                report.append("\n\n").append(sample.uuid()).append(" / ").append(sample.taskType().replace(" / ", " ／ "))
                         .append(" / ").append(sample.workflowName().replace(" / ", " ／ ")).append(" / ")
-                        .append(sample.errorType()).append(" / ").append(sample.error());
+                        .append(sample.errorType());
+                if (!sample.times().isBlank()) report.append('\n').append(sample.times());
+                if (!sample.errorCode().isBlank()) report.append("\n错误码：").append(sample.errorCode());
+                if (!sample.description().isBlank()) report.append("\n错误详情：").append(sample.description());
+                report.append("\n错误原文（脱敏）\n").append(sample.error());
             }
         }
         Map<String, Object> metrics = Map.of("windowStart", windowStart.toInstant().toString(), "windowEnd", windowEnd.toInstant().toString(),
@@ -169,22 +203,61 @@ final class HourlyErrorReport {
 
     static String unavailable(ZonedDateTime windowStart, ZonedDateTime windowEnd, String safeReason) {
         StringBuilder report = header(windowStart, windowEnd).append("\n小时统计未完成。P0 读取失败，无法生成该小时的可靠统计。");
-        String reason = shorten(cleanLine(safeReason == null ? "" : safeReason, List.of()), MAX_SAMPLE_ERROR_LENGTH);
+        String reason = shorten(cleanLine(safeReason == null ? "" : safeReason, List.of()), MAX_ERROR_SUMMARY_LENGTH);
         if (!reason.isBlank()) report.append("\n读取失败原因: ").append(reason);
         return report.toString();
     }
 
     private static StringBuilder header(ZonedDateTime windowStart, ZonedDateTime windowEnd) {
         return new StringBuilder("AIAPI 数据异常监控｜最近 1 小时\n\n窗口: ")
-                .append(WINDOW_TIME.format(windowStart)).append(" ~ ").append(WINDOW_TIME.format(windowEnd)).append(" (Shanghai)\n");
+                .append(WINDOW_TIME.format(windowStart)).append(" ~ ").append(WINDOW_TIME.format(windowEnd)).append(" (Shanghai)｜北京时间\n");
     }
 
-    private static String errorMessage(JsonNode row) {
-        String message = text(row, MESSAGE_FIELDS);
-        if (!EMPTY_ERRORS.contains(message.toLowerCase(Locale.ROOT))) return message;
-        JsonNode error = row.path("error");
-        if (error.isObject()) return text(error, "message", "error_message", "errorMessage", "detail", "description", "reason");
-        return error.isTextual() ? error.textValue().strip() : "";
+    private static String sampleTimes(JsonNode row, ZoneId sourceZone) {
+        var times = new StringJoiner(" · ");
+        String created = sampleTime(row, sourceZone, "created_at", "create_time", "created_time", "createdAt", "createTime", "createdTime", "created_on", "createdOn");
+        String updated = sampleTime(row, sourceZone, "updated_at", "update_time", "updated_time", "updatedAt", "updateTime", "updatedTime", "updated_on", "updatedOn");
+        if (!created.isBlank()) times.add("创建时间 " + created);
+        if (!updated.isBlank()) times.add("最后更新时间 " + updated);
+        return times.toString();
+    }
+
+    private static String sampleTime(JsonNode row, ZoneId sourceZone, String... fields) {
+        for (String field : fields) {
+            JsonNode value = row.path(field);
+            if (!value.isTextual() && !value.isNumber()) continue;
+            try { return SAMPLE_TIME.format(P0Client.parseTime(value.asText().strip(), sourceZone)); }
+            catch (IOException ignored) { /* Try another populated timestamp alias. */ }
+        }
+        return "";
+    }
+
+    private static List<String> errorMessages(JsonNode row) {
+        Set<String> messages = new LinkedHashSet<>();
+        collectErrorFields(row, false, messages, 0);
+        return List.copyOf(messages);
+    }
+
+    private static void collectErrorFields(JsonNode object, boolean errorObject, Set<String> messages, int depth) {
+        object.fields().forEachRemaining(field -> {
+            if (ERROR_FIELDS.contains(field.getKey()) || errorObject && ERROR_OBJECT_FIELDS.contains(field.getKey()))
+                collectErrorValue(field.getValue(), messages, depth + 1);
+        });
+    }
+
+    private static void collectErrorValue(JsonNode node, Set<String> messages, int depth) {
+        if (depth > MAX_ERROR_NESTING) return;
+        if (node.isObject()) collectErrorFields(node, true, messages, depth);
+        else if (node.isArray()) node.forEach(item -> collectErrorValue(item, messages, depth + 1));
+        else if (node.isTextual() && !EMPTY_ERRORS.contains(node.asText().strip().toLowerCase(Locale.ROOT))) messages.add(node.asText());
+    }
+
+    private static boolean detailedError(String message) {
+        return !message.isBlank() && !statusOnly(message);
+    }
+
+    private static boolean statusOnly(String message) {
+        return STATUS_ONLY_ERRORS.contains(message.strip().toLowerCase(Locale.ROOT));
     }
 
     private static String text(JsonNode row, String... fields) {
@@ -195,26 +268,61 @@ final class HourlyErrorReport {
         return "";
     }
 
-    private static String cleanError(String error, List<String> secrets) {
-        // Drop structured payloads and stack frames before making a one-line excerpt.
-        if (EMPTY_ERRORS.contains(error.toLowerCase(Locale.ROOT)) || isStructuredData(error)) return "";
-        return error.lines().map(String::strip).filter(line -> !isStructuredData(line) && !STACK_FRAME.matcher(line).find())
-                .map(line -> cleanLine(line, secrets)).filter(line -> !line.isBlank()).collect(Collectors.joining(" "));
+    private static String normalizeError(String error) {
+        // Keep stack frames in the sample without basing error signatures on line numbers and file paths.
+        return error.lines().map(String::strip).filter(line -> !STACK_FRAME.matcher(line).find())
+                .map(line -> WHITESPACE.matcher(line).replaceAll(" ")).filter(line -> !line.isBlank()).collect(Collectors.joining(" "));
     }
 
-    private static boolean isStructuredData(String line) {
-        return line.startsWith("{") || line.startsWith("[{") || line.startsWith("[\"");
+    private static OriginalError originalError(String original, List<String> secrets) {
+        String input = original.stripLeading();
+        if (input.startsWith("{") || input.startsWith("[")) {
+            try {
+                JsonNode parsed = Json.MAPPER.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                        .readTree(input);
+                if (parsed != null && parsed.isContainerNode()) {
+                    JsonNode safe = redactErrorJson(parsed, secrets);
+                    String text = safe.equals(parsed) ? original : original.lines().count() > 1 ? safe.toPrettyString() : safe.toString();
+                    Set<String> details = new LinkedHashSet<>();
+                    collectErrorValue(safe, details, 0);
+                    String description = details.stream().filter(HourlyErrorReport::detailedError).map(HourlyErrorReport::normalizeError)
+                            .filter(part -> !part.isBlank()).distinct().collect(Collectors.joining(" · "));
+                    return new OriginalError(text, description);
+                }
+            } catch (com.fasterxml.jackson.core.JsonProcessingException ignored) {
+                // A provider may put unstructured error text after a leading bracket.
+            }
+        }
+        return new OriginalError(redactErrorText(original, secrets), "");
     }
 
-    private static String cleanLine(String value, List<String> secrets) {
+    private static JsonNode redactErrorJson(JsonNode node, List<String> secrets) {
+        if (node.isObject()) {
+            ObjectNode safe = Json.MAPPER.createObjectNode();
+            node.fields().forEachRemaining(field -> safe.set(redactErrorText(field.getKey(), secrets),
+                    PRIVATE_JSON_FIELD.matcher(field.getKey()).matches() ? TextNode.valueOf("[已隐藏]") : redactErrorJson(field.getValue(), secrets)));
+            return safe;
+        }
+        if (node.isArray()) {
+            var safe = Json.MAPPER.createArrayNode();
+            node.forEach(value -> safe.add(redactErrorJson(value, secrets)));
+            return safe;
+        }
+        return node.isTextual() ? TextNode.valueOf(redactErrorText(node.asText(), secrets)) : node;
+    }
+
+    private static String redactErrorText(String value, List<String> secrets) {
         String clean = value;
         for (String secret : secrets) clean = clean.replace(secret, "[已隐藏]");
         clean = LINK.matcher(clean).replaceAll("[链接已隐藏]");
         clean = CREDENTIAL.matcher(clean).replaceAll("$1[已隐藏]");
         clean = AUTH_TOKEN.matcher(clean).replaceAll("[已隐藏]");
         clean = COOKIE.matcher(clean).replaceAll("Cookie: [已隐藏]");
-        clean = PAYLOAD.matcher(clean).replaceAll("[载荷已隐藏]");
-        return WHITESPACE.matcher(clean).replaceAll(" ").strip();
+        return PAYLOAD.matcher(clean).replaceAll("[载荷已隐藏]");
+    }
+
+    private static String cleanLine(String value, List<String> secrets) {
+        return WHITESPACE.matcher(redactErrorText(value, secrets)).replaceAll(" ").strip();
     }
 
     private static ErrorType classify(String code, String error) {
@@ -225,10 +333,15 @@ final class HourlyErrorReport {
         return cause.isBlank() ? ErrorType.NO_DETAIL : ErrorType.OTHER;
     }
 
-    private static void appendGroups(StringBuilder report, String title, Map<String, Long> groups) {
+    private static void appendGroups(StringBuilder report, String title, Map<String, Long> groups, int maxRows) {
         report.append("\n\n【").append(title).append('】');
-        groups.entrySet().stream().sorted(GROUP_ORDER).forEach(entry -> report.append('\n').append(entry.getKey())
-                .append(": ").append(entry.getValue()));
+        List<Map.Entry<String, Long>> ordered = groups.entrySet().stream().sorted(GROUP_ORDER).toList();
+        int visible = Math.min(maxRows, ordered.size());
+        for (var entry : ordered.subList(0, visible)) report.append('\n').append(entry.getKey()).append(": ").append(entry.getValue());
+        if (ordered.size() > visible) {
+            long remainder = ordered.subList(visible, ordered.size()).stream().mapToLong(Map.Entry::getValue).sum();
+            report.append("\n其余 ").append(ordered.size() - visible).append(" 项: ").append(remainder);
+        }
     }
 
     private static void appendTroubleshooting(StringBuilder report, Map<String, Long> groups) {

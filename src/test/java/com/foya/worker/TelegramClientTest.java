@@ -75,6 +75,72 @@ class TelegramClientTest {
     }
 
     @Test
+    void hourlyReportStylesHeadingsAndUuidWhileEscapingTaskData() throws Exception {
+        List<JsonNode> bodies = new ArrayList<>();
+        TelegramClient client = start(exchange -> {
+            bodies.add(Json.MAPPER.readTree(exchange.getRequestBody()));
+            reply(exchange, 200, "{\"ok\":true,\"result\":{\"message_id\":79}}");
+        });
+        String uuid = "b9432bc5-a989-4f03-8623-9d7b8252c262";
+        String text = "【小时错误监控 · 试发】\n\nAIAPI 数据异常监控｜最近 1 小时\n\n"
+                + "失败总数: 1 / 错误签名数: 1\n\n【错误样本】\n" + uuid + " / 异常任务\n错误原文（脱敏）\n"
+                + "  <a href=\"https://invalid.example\">stack frame</a> & get <node>\n&lt;literal&gt;";
+
+        assertEquals(1, client.sendHourlyReport(config(), text).get("count"));
+        JsonNode body = bodies.getFirst();
+        String html = body.path("text").asText();
+        assertEquals("HTML", body.path("parse_mode").asText());
+        assertTrue(html.contains("<b>【小时错误监控 · 试发】</b>"));
+        assertTrue(html.contains("<b>AIAPI 数据异常监控｜最近 1 小时</b>"));
+        assertTrue(html.contains("<b>失败总数: 1 / 错误签名数: 1</b>"));
+        assertTrue(html.contains("<b>【错误样本】</b>\n<code>" + uuid + "</code> / 异常任务"));
+        assertTrue(html.contains("<b>错误原文（脱敏）</b>\n  &lt;a href="));
+        assertFalse(html.contains("<a href="));
+        assertEquals(text, visibleText(html));
+    }
+
+    @Test
+    void hourlyReportSplitsByVisibleLengthBeforeEscapingWithoutLosingLineBreaks() throws Exception {
+        List<String> parts = new ArrayList<>();
+        TelegramClient client = start(exchange -> {
+            var body = Json.MAPPER.readTree(exchange.getRequestBody());
+            assertEquals("HTML", body.path("parse_mode").asText());
+            parts.add(body.path("text").asText());
+            reply(exchange, 200, "{\"ok\":true,\"result\":{\"message_id\":80}}");
+        });
+        String text = "【错误样本】\n错误原文（脱敏）\n\n" + "😀" + "<&😀>".repeat(1300) + "\n\n末行";
+
+        assertTrue((Integer) client.sendHourlyReport(config(), text).get("count") > 1);
+        List<String> visible = parts.stream().map(TelegramClientTest::visibleText).toList();
+        for (String part : visible) {
+            assertTrue(part.length() <= 4096);
+            assertFalse(Character.isLowSurrogate(part.charAt(0)));
+            assertFalse(Character.isHighSurrogate(part.charAt(part.length() - 1)));
+        }
+        assertEquals(text, String.join("", visible));
+    }
+
+    @Test
+    void hourlyPendingReportAlsoStylesTheTrialHeadingAndTotal() throws Exception {
+        List<JsonNode> bodies = new ArrayList<>();
+        TelegramClient client = start(exchange -> {
+            bodies.add(Json.MAPPER.readTree(exchange.getRequestBody()));
+            reply(exchange, 200, "{\"ok\":true,\"result\":{\"message_id\":81}}");
+        });
+        String text = "【小时 Pending · 试发】\n\nAIAPI 当前 Pending 任务统计\nPending 总数: 1";
+        client.sendHourlyReport(config(), text);
+        String html = bodies.getFirst().path("text").asText();
+        assertTrue(html.contains("<b>【小时 Pending · 试发】</b>"));
+        assertTrue(html.contains("<b>AIAPI 当前 Pending 任务统计</b>"));
+        assertTrue(html.contains("<b>Pending 总数: 1</b>"));
+        assertEquals(text, visibleText(html));
+    }
+
+    private static String visibleText(String html) {
+        return html.replaceAll("</?(b|code)>", "").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    }
+
+    @Test
     void splitRespectsNewlineAndNeverBreaksSurrogatePair() {
         String text = "首行\n" + "😀".repeat(4100) + "\n末行";
         List<String> parts = TelegramClient.splitMessage(text);

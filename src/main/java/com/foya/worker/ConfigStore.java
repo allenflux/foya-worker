@@ -14,6 +14,8 @@ import java.util.UUID;
 public final class ConfigStore {
     private final Path file;
     private AppConfig stored;
+    private long hourlyScheduleRevision;
+    private long hourlyPendingScheduleRevision;
     public ConfigStore(Path dataDirectory) throws IOException {
         FilesSupport.privateDirectory(dataDirectory);
         file = dataDirectory.resolve("config.json");
@@ -21,6 +23,8 @@ public final class ConfigStore {
         snapshot().validate();
     }
     public synchronized AppConfig snapshot() { return effective(stored); }
+    synchronized long hourlyScheduleRevision() { return hourlyScheduleRevision; }
+    synchronized long hourlyPendingScheduleRevision() { return hourlyPendingScheduleRevision; }
     private static AppConfig effective(AppConfig source) {
         AppConfig config = Json.MAPPER.convertValue(source, AppConfig.class);
         applyEnv(config, "P0_API_KEY", "p0ApiKey");
@@ -55,6 +59,7 @@ public final class ConfigStore {
         ObjectNode safe = Json.MAPPER.valueToTree(effective);
         safe.remove("p0ApiKey"); safe.remove("telegramBotToken"); safe.remove("llmApiKey");
         safe.remove("channelNames"); safe.remove("workflowNames"); safe.remove("taskTypePrices"); safe.remove("telegramBotsExplicitlyConfigured");
+        safe.remove("workflowPriceRules"); safe.remove("workflowPriceDate");
         ArrayNode bots = Json.MAPPER.createArrayNode();
         for (TelegramBotConfig bot : effective.telegramBots) {
             ObjectNode item = Json.MAPPER.valueToTree(bot);
@@ -82,10 +87,16 @@ public final class ConfigStore {
                 merged.set("taskTypePrices", Json.MAPPER.valueToTree(parsePrices(field.getValue())));
                 continue;
             }
+            if (field.getKey().equals("workflowPriceRules") && !field.getValue().isObject())
+                throw new IllegalArgumentException("工作流价目应为 JSON 对象。");
+            if (field.getKey().equals("workflowPriceDate") && !field.getValue().isTextual())
+                throw new IllegalArgumentException("工作流价目日期应为 YYYY-MM-DD。");
             if (field.getKey().equals("amountsEnabled") && !field.getValue().isBoolean())
                 throw new IllegalArgumentException("金额统计开关应为布尔值。");
             if (field.getKey().equals("hourlyErrorEnabled") && !field.getValue().isBoolean())
                 throw new IllegalArgumentException("小时错误监控开关应为布尔值。");
+            if (field.getKey().equals("hourlyPendingEnabled") && !field.getValue().isBoolean())
+                throw new IllegalArgumentException("小时 Pending 推送开关应为布尔值。");
             if (List.of("p0ApiKey", "telegramBotToken", "llmApiKey").contains(field.getKey())) {
                 if (!field.getValue().isTextual()) throw new IllegalArgumentException("密钥配置应为字符串。");
                 if (field.getValue().asText().isBlank()) continue;
@@ -184,13 +195,18 @@ public final class ConfigStore {
         AppConfig next = merged(input);
         effective(next).validate();
         FilesSupport.writeJson(file, next);
+        if (stored.hourlyErrorEnabled != next.hourlyErrorEnabled) hourlyScheduleRevision++;
+        if (stored.hourlyPendingEnabled != next.hourlyPendingEnabled) hourlyPendingScheduleRevision++;
         stored = next;
         return publicConfig();
     }
     public synchronized Map<String,Object> mappings() {
         Map<String,String> prices = new java.util.LinkedHashMap<>();
         stored.taskTypePrices.forEach((key, price) -> prices.put(key, price.stripTrailingZeros().toPlainString()));
+        int skuCount = stored.workflowPriceRules.values().stream().mapToInt(rule -> rule.prices().size()).sum();
         return Map.of("channelNames", Map.copyOf(stored.channelNames), "workflowNames", Map.copyOf(stored.workflowNames),
-                "taskTypePrices", prices, "amountsEnabled", stored.amountsEnabled);
+                "taskTypePrices", prices, "amountsEnabled", stored.amountsEnabled,
+                "workflowPriceSummary", Map.of("workflowCount", stored.workflowPriceRules.size(), "skuCount", skuCount,
+                        "date", stored.workflowPriceDate));
     }
 }

@@ -13,14 +13,23 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.regex.Pattern;
 
 /** Telegram API adapter. Credentials and upstream response bodies never enter errors. */
 public final class TelegramClient {
     private static final int MAX_TEXT_LENGTH = 4096;
+    private static final Set<String> HOURLY_HEADINGS = Set.of(
+            "【小时错误监控 · 试发】", "AIAPI 数据异常监控｜最近 1 小时", "【按错误类型】", "【按 task_type】",
+            "【按 Workflow name】", "【网络错误排查】", "【错误样本】", "错误原文（脱敏）", "【AI 排查建议】",
+            HourlyPendingReport.TRIAL_HEADING, HourlyPendingReport.TITLE);
+    private static final Pattern HOURLY_TOTALS = Pattern.compile("失败总数: [0-9]+ / 错误签名数: [0-9]+|"
+            + Pattern.quote(HourlyPendingReport.TOTAL_LABEL) + "[0-9]+");
+    private static final Pattern SAMPLE_UUID = Pattern.compile("(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?= / )");
     private final URI base;
     private final HttpClient client;
     private final Duration requestTimeout;
@@ -60,6 +69,15 @@ public final class TelegramClient {
 
     /** Explicit delivery only. Ambiguous transport failures are never automatically retried. */
     public Map<String, Object> sendReport(AppConfig config, String text) throws IOException {
+        return sendReport(config, text, false);
+    }
+
+    /** Styles the hourly report while keeping upstream text as literal content. */
+    public Map<String, Object> sendHourlyReport(AppConfig config, String text) throws IOException {
+        return sendReport(config, text, true);
+    }
+
+    private Map<String, Object> sendReport(AppConfig config, String text, boolean hourly) throws IOException {
         String token = token(config);
         String chatId = value(config.telegramChatId);
         if (!chatId.matches("-?[0-9]+|@[A-Za-z0-9_]{5,}")) {
@@ -75,12 +93,13 @@ public final class TelegramClient {
                 throw new IllegalArgumentException("Telegram 话题 ID 必须为正整数");
             }
         }
-        List<String> parts = splitMessage(text);
+        List<String> parts = splitMessage(text, hourly);
         List<Long> messageIds = new ArrayList<>();
         for (String part : parts) {
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("chat_id", chatId);
-            body.put("text", part);
+            body.put("text", hourly ? hourlyHtml(part) : part);
+            if (hourly) body.put("parse_mode", "HTML");
             body.put("disable_web_page_preview", true);
             if (thread != null) body.put("message_thread_id", thread);
             try {
@@ -101,6 +120,10 @@ public final class TelegramClient {
     }
 
     static List<String> splitMessage(String text) {
+        return splitMessage(text, false);
+    }
+
+    private static List<String> splitMessage(String text, boolean retainLineBreak) {
         if (text == null || text.isBlank()) throw new IllegalArgumentException("报表内容为空，无法发送");
         List<String> parts = new ArrayList<>();
         int position = 0;
@@ -108,12 +131,34 @@ public final class TelegramClient {
             int limit = position + MAX_TEXT_LENGTH;
             if (Character.isHighSurrogate(text.charAt(limit - 1)) && Character.isLowSurrogate(text.charAt(limit))) limit--;
             int newline = text.lastIndexOf('\n', limit - 1);
-            int cut = newline > position ? newline : limit;
+            boolean splitAtNewline = newline > position;
+            int nextPosition = splitAtNewline ? newline + 1 : limit;
+            int cut = splitAtNewline && !retainLineBreak ? newline : nextPosition;
             parts.add(text.substring(position, cut));
-            position = newline > position ? cut + 1 : cut;
+            position = nextPosition;
         }
         if (position < text.length()) parts.add(text.substring(position));
         return List.copyOf(parts);
+    }
+
+    private static String hourlyHtml(String part) {
+        String[] lines = part.split("\n", -1);
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            if (HOURLY_HEADINGS.contains(line) || HOURLY_TOTALS.matcher(line).matches()) {
+                lines[i] = "<b>" + escapeHtml(line) + "</b>";
+            } else {
+                var uuid = SAMPLE_UUID.matcher(line);
+                lines[i] = uuid.find()
+                        ? "<code>" + uuid.group() + "</code>" + escapeHtml(line.substring(uuid.end()))
+                        : escapeHtml(line);
+            }
+        }
+        return String.join("\n", lines);
+    }
+
+    private static String escapeHtml(String text) {
+        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
     }
 
     private JsonNode request(String token, String method, Map<String, Object> body, boolean sending) throws IOException {

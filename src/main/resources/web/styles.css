@@ -177,6 +177,7 @@ a { text-underline-offset: 3px; }
 .overview-metrics .card-body > .small:first-child { font-size: 13px; }
 #metric-count, #metric-total, #metric-fee { margin: 8px 0 !important; font-size: clamp(24px, 3vw, 34px) !important; font-weight: 650 !important; line-height: 1.25; letter-spacing: -.035em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .overview-metrics #metric-fee:lang(zh-CN) { letter-spacing: -.015em; }
+.overview-metrics #metric-fee.fee-estimate { font-size: clamp(17px, 2.2vw, 25px) !important; }
 .btn { --bs-btn-border-radius: 7px; --bs-btn-font-size: 14px; --bs-btn-font-weight: 550; min-height: 36px; padding: 7px 13px; line-height: 1.4; transition: background-color .15s, color .15s, transform .14s ease-out, box-shadow .15s; }
 .btn-sm { --bs-btn-font-size: 13px; padding: 7px 12px; }
 .btn-primary { --bs-btn-bg: var(--app-action); --bs-btn-border-color: transparent; --bs-btn-hover-bg: var(--app-blue-hover); --bs-btn-hover-border-color: transparent; --bs-btn-active-bg: var(--app-blue-ink); --bs-btn-active-border-color: transparent; --bs-btn-disabled-bg: var(--app-action); --bs-btn-disabled-border-color: transparent; }

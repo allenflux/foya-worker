@@ -45,6 +45,7 @@ class WorkerHourlyErrorTest {
     private volatile boolean rejectFirstChat;
     private volatile boolean aiUnavailable;
     private volatile boolean sampleAnyHour;
+    private volatile String reportError = RAW_ERROR;
     private final HttpClient client = HttpClient.newHttpClient();
     private final List<String> p0Queries = new CopyOnWriteArrayList<>();
     private final List<JsonNode> telegramMessages = new CopyOnWriteArrayList<>();
@@ -64,7 +65,8 @@ class WorkerHourlyErrorTest {
                         : "2026-12-09T20:59:59.999999Z";
                 List<Map<String, Object>> tasks = sampleAnyHour || start.equals("2026-12-09T20:00:00.000000")
                         ? List.of(Map.of("uuid", UUID, "status", -1, "created_at", createdAt,
-                               "task_type", "generate_subtitle_render", "workflow_name", "字幕渲染", "error", RAW_ERROR))
+                               "task_type", "generate_subtitle_render", "workflow_name", "字幕渲染",
+                               "error", reportError, "error_code", "FAILED"))
                         : List.of();
                 reply(exchange, 200, Map.of("data", Map.of("list", tasks, "total", tasks.size())));
             }
@@ -93,7 +95,7 @@ class WorkerHourlyErrorTest {
         rejectFirstChat = true;
         try (WorkerService worker = worker()) {
             configure(worker, false, false, true);
-            worker.hourlyErrorTick(HOUR_END);
+            worker.hourlyErrorTick(HOUR_END.minusSeconds(1));
             assertTrue(p0Queries.isEmpty());
             configure(worker, true, false, true);
             worker.hourlyErrorTick(HOUR_END);
@@ -103,6 +105,7 @@ class WorkerHourlyErrorTest {
         assertTrue(p0Queries.getFirst().contains("status=-1"));
         assertTrue(p0Queries.getFirst().contains("end_time=2026-12-09T20:59:59.999999"));
         assertEquals(2, telegramMessages.size());
+        assertTrue(telegramMessages.stream().allMatch(body -> body.path("parse_mode").asText().equals("HTML")));
         assertEquals("-100111", telegramMessages.getFirst().path("chat_id").asText());
         assertEquals("-100222", telegramMessages.getLast().path("chat_id").asText());
         assertEquals(17, telegramMessages.getLast().path("message_thread_id").asInt());
@@ -127,10 +130,105 @@ class WorkerHourlyErrorTest {
         assertTrue(message(3).contains("失败总数: 0 / 错误签名数: 0"));
     }
 
+    @Test void startupMidHourWaitsForTheUpcomingBoundary() throws Exception {
+        Instant nextBoundary = HOUR_END.plus(1, ChronoUnit.HOURS);
+        try (WorkerService worker = worker()) {
+            configure(worker, true, false, false);
+            worker.hourlyErrorTick(HOUR_END.plus(30, ChronoUnit.MINUTES));
+            worker.hourlyErrorTick(nextBoundary.minusSeconds(1));
+            assertTrue(p0Queries.isEmpty());
+            assertTrue(telegramMessages.isEmpty());
+
+            worker.hourlyErrorTick(nextBoundary.plusSeconds(2));
+        }
+        assertEquals(1, p0Queries.size());
+        assertTrue(p0Queries.getFirst().contains("start_time=2026-12-09T21:00:00.000000"));
+        assertTrue(p0Queries.getFirst().contains("end_time=2026-12-09T21:59:59.999999"));
+        assertEquals(1, telegramMessages.size());
+        assertTrue(message(0).contains("2026-12-10 05:00 ~ 2026-12-10 06:00 (Shanghai)"));
+    }
+
+    @Test void enablingHourlyDeliveryAfterTheBoundaryWaitsForTheNextHour() throws Exception {
+        try (WorkerService worker = worker()) {
+            configure(worker, false, false, false);
+            worker.hourlyErrorTick(HOUR_END.minusSeconds(1));
+            worker.hourlyErrorTick(HOUR_END);
+            configure(worker, true, false, false);
+            worker.hourlyErrorTick(HOUR_END.plusSeconds(5));
+            worker.hourlyErrorTick(HOUR_END.plus(30, ChronoUnit.MINUTES));
+            assertTrue(p0Queries.isEmpty());
+            assertTrue(telegramMessages.isEmpty());
+
+            worker.hourlyErrorTick(HOUR_END.plus(1, ChronoUnit.HOURS));
+        }
+        assertEquals(1, p0Queries.size());
+        assertEquals(1, telegramMessages.size());
+        assertTrue(message(0).contains("2026-12-10 05:00 ~ 2026-12-10 06:00 (Shanghai)"));
+    }
+
+    @Test void lateRecipientJoinsTheNextHourEvenWhenThePreviousReportIsRetrying() throws Exception {
+        p0Unavailable = true;
+        try (WorkerService worker = worker()) {
+            configure(worker, true, false, false);
+            worker.hourlyErrorTick(HOUR_END.minusSeconds(1));
+            worker.hourlyErrorTick(HOUR_END);
+            assertEquals(1, p0Queries.size());
+            assertTrue(telegramMessages.isEmpty());
+
+            configure(worker, true, false, true);
+            p0Unavailable = false;
+            worker.hourlyErrorTick(HOUR_END.plus(5, ChronoUnit.MINUTES));
+            assertEquals(2, p0Queries.size());
+            assertEquals(List.of("-100111"), deliveredChatIds());
+
+            worker.hourlyErrorTick(HOUR_END.plus(1, ChronoUnit.HOURS));
+        }
+        assertEquals(3, p0Queries.size());
+        assertEquals(List.of("-100111", "-100111", "-100222"), deliveredChatIds());
+    }
+
+    @Test void resumingTicksLateDoesNotBackfillTheMissedBoundary() throws Exception {
+        try (WorkerService worker = worker()) {
+            configure(worker, true, false, false);
+            worker.hourlyErrorTick(HOUR_END.minusSeconds(1));
+            worker.hourlyErrorTick(HOUR_END.plus(30, ChronoUnit.MINUTES));
+            assertTrue(p0Queries.isEmpty());
+            assertTrue(telegramMessages.isEmpty());
+
+            worker.hourlyErrorTick(HOUR_END.plus(1, ChronoUnit.HOURS));
+        }
+        assertEquals(1, p0Queries.size());
+        assertTrue(message(0).contains("2026-12-10 05:00 ~ 2026-12-10 06:00 (Shanghai)"));
+    }
+
+    @Test void turningDeliveryOffAndOnBetweenRetriesCancelsTheStartedWindow() throws Exception {
+        p0Unavailable = true;
+        try (WorkerService worker = worker()) {
+            configure(worker, true, false, false);
+            worker.hourlyErrorTick(HOUR_END.minusSeconds(1));
+            worker.hourlyErrorTick(HOUR_END);
+            assertEquals(1, p0Queries.size());
+
+            configure(worker, false, false, false);
+            configure(worker, true, false, false);
+            p0Unavailable = false;
+            worker.hourlyErrorTick(HOUR_END.plus(5, ChronoUnit.MINUTES));
+            worker.hourlyErrorTick(HOUR_END.plus(10, ChronoUnit.MINUTES));
+            assertEquals(1, p0Queries.size());
+            assertTrue(telegramMessages.isEmpty());
+
+            worker.hourlyErrorTick(HOUR_END.plus(1, ChronoUnit.HOURS));
+        }
+        assertEquals(2, p0Queries.size());
+        assertEquals(1, telegramMessages.size());
+        assertTrue(message(0).contains("2026-12-10 05:00 ~ 2026-12-10 06:00 (Shanghai)"));
+    }
+
     @Test void p0FailureRetriesAndSendsAnIncompleteReportAfterExhaustion() throws Exception {
         p0Unavailable = true;
         try (WorkerService worker = worker()) {
             configure(worker, true, true, false);
+            worker.hourlyErrorTick(HOUR_END.minusSeconds(1));
             worker.hourlyErrorTick(HOUR_END);
             worker.hourlyErrorTick(HOUR_END.plusSeconds(299));
             worker.hourlyErrorTick(HOUR_END.plusSeconds(300));
@@ -150,6 +248,7 @@ class WorkerHourlyErrorTest {
     @Test void aiReceivesOnlyAggregateEvidenceAndCanAugmentTheReport() throws Exception {
         try (WorkerService worker = worker()) {
             configure(worker, true, true, false);
+            worker.hourlyErrorTick(HOUR_END.minusSeconds(1));
             worker.hourlyErrorTick(HOUR_END);
         }
         String message = message(0);
@@ -164,6 +263,7 @@ class WorkerHourlyErrorTest {
         aiUnavailable = true;
         try (WorkerService worker = worker()) {
             configure(worker, true, true, false);
+            worker.hourlyErrorTick(HOUR_END.minusSeconds(1));
             worker.hourlyErrorTick(HOUR_END);
         }
         assertEquals(1, aiRequests.size());
@@ -205,6 +305,7 @@ class WorkerHourlyErrorTest {
 
     @Test void protectedTestDeliveryUsesExactPreviewAndOneCurrentTargetWithoutChangingSchedule() throws Exception {
         sampleAnyHour = true;
+        reportError = "{\"message\": \"重试次数已达上限(50)\"}";
         try (WorkerService worker = worker(); WebServer web = new WebServer(worker, "127.0.0.1", 0)) {
             configure(worker, false, false, true);
             web.start();
@@ -219,6 +320,9 @@ class WorkerHourlyErrorTest {
             assertTrue(targetId.matches("[a-f0-9]{64}"));
 
             JsonNode preview = json(send(adminPost(web, "/preview", Map.of("includeAi", false))), 200);
+            String previewText = preview.path("text").asText();
+            assertTrue(previewText.contains("重试次数达上限: 1"));
+            assertTrue(previewText.contains(reportError));
             Map<String, Object> payload = Map.of("previewId", preview.path("id").asText(), "targetId", targetId);
             assertEquals(403, send(post(web, "/send", payload)).statusCode());
             assertEquals(403, send(adminPost(web, "/send", payload).header("Origin", "https://other.example")).statusCode());
@@ -240,7 +344,10 @@ class WorkerHourlyErrorTest {
             JsonNode success = json(firstResult.statusCode() == 200 ? firstResult : secondResult, 200);
             assertEquals(1, success.path("count").asInt());
             assertFalse(success.path("message").asText().isBlank());
-            assertEquals("【小时错误监控 · 试发】\n\n" + preview.path("text").asText(), message(0));
+            String formatted = message(0);
+            assertTrue(formatted.startsWith("<b>【小时错误监控 · 试发】</b>"));
+            assertTrue(formatted.contains("<b>【错误样本】</b>") && formatted.contains("<code>" + UUID + "</code>"));
+            assertEquals("【小时错误监控 · 试发】\n\n" + previewText, formatted.replaceAll("</?(?:b|code)>", ""));
             assertFalse(worker.configs.snapshot().hourlyErrorEnabled);
         }
         assertEquals(1, p0Queries.size());
@@ -288,6 +395,10 @@ class WorkerHourlyErrorTest {
     }
 
     private String message(int index) { return telegramMessages.get(index).path("text").asText(); }
+
+    private List<String> deliveredChatIds() {
+        return telegramMessages.stream().map(body -> body.path("chat_id").asText()).toList();
+    }
 
     private static void reply(HttpExchange exchange, int status, Object response) throws IOException {
         byte[] bytes = Json.MAPPER.writeValueAsBytes(response);

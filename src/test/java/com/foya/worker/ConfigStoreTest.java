@@ -217,6 +217,28 @@ class ConfigStoreTest {
     }
 
     @Test
+    void pendingScheduleHasItsOwnSavedSwitchAndRevision() throws Exception {
+        ConfigStore configs = new ConfigStore(directory);
+        assertFalse(configs.snapshot().hourlyPendingEnabled);
+        assertThrows(IllegalArgumentException.class, () -> configs.update(Json.MAPPER.valueToTree(Map.of("hourlyPendingEnabled", "true"))));
+        assertThrows(IllegalArgumentException.class, () -> configs.update(Json.MAPPER.valueToTree(Map.of("hourlyPendingEnabled", true))));
+        configs.update(Json.MAPPER.valueToTree(Map.of("hourlyPendingEnabled", true, "telegramBots", List.of(
+                Map.of("id", "pending-bot", "token", "123:PENDING_TEST_BOT")))));
+        assertEquals(1, configs.hourlyPendingScheduleRevision());
+        assertEquals(0, configs.hourlyScheduleRevision());
+        assertTrue(new ConfigStore(directory).snapshot().hourlyPendingEnabled);
+        assertFalse(configs.snapshot().hourlyErrorEnabled);
+
+        configs.update(Json.MAPPER.valueToTree(Map.of("hourlyErrorEnabled", true)));
+        assertEquals(1, configs.hourlyPendingScheduleRevision());
+        assertEquals(1, configs.hourlyScheduleRevision());
+        configs.update(Json.MAPPER.valueToTree(Map.of("hourlyPendingEnabled", false)));
+        assertEquals(2, configs.hourlyPendingScheduleRevision());
+        assertTrue(configs.snapshot().hourlyErrorEnabled);
+        assertEquals(false, configs.publicConfig().get("hourlyPendingEnabled"));
+    }
+
+    @Test
     void invalidBotListNeverOverwritesLastValidConfiguration() throws Exception {
         ConfigStore store = new ConfigStore(directory);
         store.update(Json.MAPPER.valueToTree(Map.of("telegramBots", List.of(Map.of("id", "bot-a", "token", "123:TOKEN")))));

@@ -63,13 +63,14 @@ public final class WebServer implements AutoCloseable {
                     if (worker.jobs.isRunning()) throw new IllegalStateException("任务运行期间请等待完成后修改映射配置。");
                     if (!input.isObject()) throw new IllegalArgumentException("映射配置应为 JSON 对象。");
                     var updates = Json.MAPPER.createObjectNode();
-                    for (String field : java.util.List.of("channelNames", "workflowNames", "taskTypePrices", "amountsEnabled")) {
+                    for (String field : java.util.List.of("channelNames", "workflowNames", "taskTypePrices", "amountsEnabled",
+                            "workflowPriceRules", "workflowPriceDate")) {
                         if (!input.has(field)) continue;
-                        if (!field.equals("amountsEnabled") && !input.get(field).isObject())
-                            throw new IllegalArgumentException("名称和单价映射应为 JSON 对象。");
+                        if (!field.equals("amountsEnabled") && !field.equals("workflowPriceDate") && !input.get(field).isObject())
+                            throw new IllegalArgumentException("名称和价格映射应为 JSON 对象。");
                         updates.set(field, input.get(field));
                     }
-                    if (updates.isEmpty()) throw new IllegalArgumentException("请提供名称映射、单价映射或金额统计开关。");
+                    if (updates.isEmpty()) throw new IllegalArgumentException("请提供名称映射、价格映射或金额统计开关。");
                     worker.configs.update(updates);
                     worker.jobs.log("info", "名称、单价映射及金额统计配置已更新"); json(exchange, 200, worker.configs.mappings());
                 }
@@ -77,6 +78,9 @@ public final class WebServer implements AutoCloseable {
                 case "GET /api/hourly-errors/targets" -> json(exchange, 200, worker.hourlyErrorTargets());
                 case "POST /api/hourly-errors/preview" -> json(exchange, 200, worker.previewHourlyErrors(body(exchange)));
                 case "POST /api/hourly-errors/send" -> json(exchange, 200, worker.sendHourlyErrorTest(body(exchange)));
+                case "GET /api/hourly-pending/targets" -> json(exchange, 200, worker.hourlyErrorTargets());
+                case "POST /api/hourly-pending/preview" -> json(exchange, 200, worker.previewHourlyPending(body(exchange)));
+                case "POST /api/hourly-pending/send" -> json(exchange, 200, worker.sendHourlyPendingTest(body(exchange)));
                 case "GET /api/tasks" -> json(exchange, 200, taskQueries.list(worker.configs.snapshot(), taskParams(exchange)));
                 case "POST /api/tasks/lookup" -> json(exchange, 200, taskQueries.lookup(worker.configs.snapshot(), body(exchange)));
                 case "GET /api/tasks/statistics" -> json(exchange, 200, taskQueries.statistics(worker.configs.snapshot(), taskParams(exchange)));

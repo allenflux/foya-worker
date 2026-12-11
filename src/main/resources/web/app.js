@@ -9,6 +9,7 @@ const viewNames = {
   overview:['日统计','Daily stats'],
   tasks:['P0 任务','P0 tasks'],
   'hourly-errors':['小时错误监控','Hourly error monitoring'],
+  'hourly-pending':['小时 Pending 任务','Hourly pending tasks'],
   'task-lookup':['单条任务查询','Task lookup'],
   settings:['配置','Settings'],
   mappings:['映射','Mappings'],
@@ -19,15 +20,22 @@ let overviewOpened = false;
 let reportSequence = 0;
 let mappingsLoaded = false;
 let mappingsLoading = false;
-const hourly = {
-  targets:[], targetsState:'idle', preview:null, previewState:'idle', sendState:'idle',
-  saving:false, includeAi:null, confirmation:null, attemptedTargets:new Set()
+let workflowPriceSummary = null;
+let pendingWorkflowPrices = null;
+const hourlyViews = {
+  'hourly-errors':hourlyMonitor('hourly-errors','hourlyErrorEnabled',true),
+  'hourly-pending':hourlyMonitor('hourly-pending','hourlyPendingEnabled',false)
 };
+let hourlyConfirmation = null;
+const activeHourly = () => hourlyViews[state.view];
 const numberFormat = new Intl.NumberFormat('en-US', {maximumFractionDigits:2});
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const number = (value) => value == null ? '—' : numberFormat.format(Number(value));
 const moneyFormat = new Intl.NumberFormat('en-US', {maximumFractionDigits:12});
 const money = (value) => value == null ? appText('未统计','Unavailable') : moneyFormat.format(Number(value));
+const cnyEstimateFormat = new Intl.NumberFormat('en-US', {
+  style:'currency', currency:'CNY', currencyDisplay:'narrowSymbol', minimumFractionDigits:2, maximumFractionDigits:6
+});
 const displayDate = (date) => typeof date === 'string' ? date.slice(5).replace('-', '/') : '—';
 const icon = (name, className='') => `<svg class="${className}"><use href="#i-${name}"/></svg>`;
 const showModal = (selector) => bootstrap.Modal.getOrCreateInstance($(selector)).show();
@@ -263,13 +271,18 @@ function renderViewName() {
 function setView(event) {
   const target = renderViewName();
   const switched = state.view !== target;
-  if (switched && target !== 'hourly-errors' && $('#hourly-send-dialog').open) $('#hourly-send-dialog').close();
+  if (switched && $('#hourly-send-dialog').open) {
+    hourlyConfirmation = null;
+    $('#hourly-send-dialog').close();
+  }
   state.view = target;
   document.body.dataset.view = target;
-  document.querySelectorAll('.view').forEach((el) => el.classList.toggle('active',el.id === `view-${target}`));
+  const section = activeHourly() ? 'hourly-errors' : target;
+  document.querySelectorAll('.view').forEach((el) => el.classList.toggle('active',el.id === `view-${section}`));
+  renderHourlyView();
   if (event && switched) {
     window.scrollTo(0,0);
-    const heading = $(`#view-${target} h1`);
+    const heading = $(`#view-${section} h1`);
     heading.tabIndex = -1;
     heading.focus({preventScroll:true});
   }
@@ -283,7 +296,7 @@ function loadModule(view) {
     void loadReport({silent:true});
   }
   if (view === 'mappings') void loadMappings();
-  if (view === 'hourly-errors' && state.config) void refreshHourlyTargets();
+  if (hourlyViews[view] && state.config) void refreshHourlyTargets(hourlyViews[view]);
 }
 
 function handleError(error,context=appText('页面操作','Page action')) {
@@ -419,13 +432,14 @@ function renderConfigLabels(config) {
 function renderConfig(config) {
   reportAiController?.abort();
   state.config = config;
-  syncHourlyConfig();
+  renderHourlyView();
   const form = $('#config-form');
   for(const name of ['p0Endpoint','cacheUploadUrl','p0ApiKeyFile','p0TimeFormat','timezone','sendTime','reportDays','p0MaxAttempts','llmBaseUrl','llmModel','llmTimeoutSeconds']) {
     if (config[name] != null && form.elements[name]) form.elements[name].value = config[name];
   }
   form.elements.scheduleEnabled.checked = Boolean(config.scheduleEnabled);
   form.elements.hourlyErrorEnabled.checked = Boolean(config.hourlyErrorEnabled);
+  form.elements.hourlyPendingEnabled.checked = Boolean(config.hourlyPendingEnabled);
   form.elements.llmEnabled.checked = Boolean(config.llmEnabled);
   state.summary = null;
   form.elements.p0ApiKey.value = '';
@@ -458,18 +472,28 @@ function renderConfig(config) {
 
 function updateActions() {
   const running = Boolean(state.status?.running);
-  $('#pull-button').disabled = running || state.busy.has('#pull-button');
+  const pulling = running || state.busy.has('#pull-button') || state.busy.has('#pull-billing-usage');
+  $('#pull-button').disabled = pulling;
+  $('#pull-billing-usage').disabled = pulling;
   $('#send-button').disabled = running || state.busy.has('#send-button') || state.busy.has('#summary-button') || !state.report || readyBots().length === 0;
   $('#copy-button').disabled = !state.report;
   $('#summary-button').disabled = running || !state.report || state.busy.has('#summary-button');
 }
 
-function hourlyAiReady() {
-  return Boolean(state.config?.llmEnabled && state.config?.llmApiKeyConfigured);
+function hourlyMonitor(view, enabledKey, supportsAi) {
+  return {
+    view, enabledKey, supportsAi,
+    targets:[], targetsState:'idle', selectedTargetId:'', preview:null, previewState:'idle', sendState:'idle',
+    saving:false, enabledDraft:null, includeAi:null, attemptedTargets:new Set()
+  };
 }
 
-function selectedHourlyTarget() {
-  return hourly.targets.find((target) => target.id === $('#hourly-target').value);
+function hourlyAiReady(monitor) {
+  return Boolean(monitor.supportsAi && state.config?.llmEnabled && state.config?.llmApiKeyConfigured);
+}
+
+function selectedHourlyTarget(monitor) {
+  return monitor.targets.find((target) => target.id === monitor.selectedTargetId);
 }
 
 function hourlyTargetLabel(target) {
@@ -477,98 +501,122 @@ function hourlyTargetLabel(target) {
     .filter(Boolean).join(' · ');
 }
 
-function hourlyPeriod(preview) {
+function hourlyConfirmationTime(monitor) {
+  const preview = monitor.preview;
+  if (!preview) return '';
+  const pending = monitor.view === 'hourly-pending';
+  const format = new Intl.DateTimeFormat(window.AppLanguage.locale(), {
+    timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23',
+    second:pending ? '2-digit' : undefined
+  });
+  if (pending) {
+    const asOf = new Date(preview.asOf ?? NaN);
+    if (!Number.isFinite(asOf.getTime())) return '';
+    return appText(`查询时间 ${format.format(asOf)} · 北京时间`,`Snapshot time ${format.format(asOf)} · Beijing time`);
+  }
   const start = new Date(preview.windowStart), end = new Date(preview.windowEnd);
   if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) return '';
-  const format = new Intl.DateTimeFormat(window.AppLanguage.locale(), {
-    timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'
-  });
   return `${format.format(start)} – ${format.format(end)} · Asia/Shanghai`;
 }
 
-function syncHourlyConfig() {
-  $('#hourly-enabled').checked = Boolean(state.config?.hourlyErrorEnabled);
-  $('#hourly-include-ai').checked = hourlyAiReady() && (hourly.includeAi ?? true);
-  updateHourlyActions();
-}
-
-function updateHourlyActions() {
+function updateHourlyActions(monitor) {
   const hasConfig = Boolean(state.config);
-  const enabled = Boolean(state.config?.hourlyErrorEnabled);
-  const canSave = hasConfig && $('#hourly-enabled').checked !== enabled;
-  const generating = hourly.previewState === 'loading';
-  const sending = hourly.sendState === 'loading';
-  const target = selectedHourlyTarget();
-  $('#hourly-enabled').disabled = !hasConfig || hourly.saving;
-  $('#hourly-save').disabled = !canSave || hourly.saving;
-  $('#hourly-schedule-state').textContent = hourly.saving ? appText('正在保存…','Saving…')
+  const enabled = Boolean(state.config?.[monitor.enabledKey]);
+  const requested = monitor.enabledDraft ?? enabled;
+  const canSave = hasConfig && requested !== enabled;
+  const generating = monitor.previewState === 'loading';
+  const sending = monitor.sendState === 'loading';
+  const target = selectedHourlyTarget(monitor);
+  $('#hourly-enabled').checked = requested;
+  $('#hourly-enabled').disabled = !hasConfig || monitor.saving;
+  $('#hourly-save').disabled = !canSave || monitor.saving;
+  $('#hourly-schedule-state').textContent = monitor.saving ? appText('正在保存…','Saving…')
     : !hasConfig ? appText('等待加载配置','Waiting for settings')
     : canSave ? appText('有未保存更改','Unsaved changes')
     : enabled ? appText('已启用','Enabled') : appText('已关闭','Off');
-  const aiReady = hourlyAiReady();
+  const aiReady = hourlyAiReady(monitor);
+  $('#hourly-include-ai').checked = aiReady && (monitor.includeAi ?? true);
   $('#hourly-include-ai').disabled = !aiReady || generating || sending;
   $('#hourly-ai-state').textContent = aiReady
     ? appText('使用已保存的模型配置。','Uses the saved model settings.')
     : appText('请先启用 AI 并配置密钥。','Enable AI and configure a key in Settings.');
   $('#hourly-preview').disabled = !hasConfig || generating || sending;
-  $('#hourly-copy').disabled = !hourly.preview || generating;
-  $('#hourly-refresh-targets').disabled = hourly.targetsState === 'loading' || sending;
-  $('#hourly-target').disabled = hourly.targetsState !== 'ready' || !hourly.targets.length || sending;
-  $('#hourly-send').disabled = !hourly.preview || !target || hourly.targetsState !== 'ready'
-    || generating || sending || hourly.attemptedTargets.has(target.id);
+  $('#hourly-copy').disabled = !monitor.preview || generating;
+  $('#hourly-refresh-targets').disabled = monitor.targetsState === 'loading' || sending;
+  $('#hourly-target').disabled = monitor.targetsState !== 'ready' || !monitor.targets.length || sending;
+  $('#hourly-send').disabled = !monitor.preview || !target || monitor.targetsState !== 'ready'
+    || generating || sending || monitor.attemptedTargets.has(target.id);
 }
 
-function renderHourlyTargets() {
+function renderHourlyTargets(monitor) {
   const select = $('#hourly-target');
-  const selected = select.value;
-  const options = hourly.targets.map((target) => new Option(hourlyTargetLabel(target),target.id));
+  const options = monitor.targets.map((target) => new Option(hourlyTargetLabel(target),target.id));
   select.replaceChildren(new Option(appText('选择接收会话','Select a recipient'),''),...options);
-  if (hourly.targets.some((target) => target.id === selected)) select.value = selected;
-  const count = hourly.targets.length;
-  $('#hourly-targets-state').textContent = hourly.targetsState === 'loading' ? appText('正在读取接收会话…','Loading recipients…')
-    : hourly.targetsState === 'error' ? appText('读取失败，请刷新。','Could not load recipients. Refresh to retry.')
+  select.value = selectedHourlyTarget(monitor)?.id ?? '';
+  const count = monitor.targets.length;
+  $('#hourly-targets-state').textContent = monitor.targetsState === 'idle' ? ''
+    : monitor.targetsState === 'loading' ? appText('正在读取接收会话…','Loading recipients…')
+    : monitor.targetsState === 'error' ? appText('读取失败，请刷新。','Could not load recipients. Refresh to retry.')
     : count ? appText(`${count} 个可用会话`,`${count} available ${count === 1 ? 'recipient' : 'recipients'}`)
     : appText('暂无可用会话。请启用机器人并配置 Chat ID，或在 Telegram 上发送 /start。','No recipients available. Enable a bot and set a Chat ID, or send /start in Telegram.');
-  updateHourlyActions();
 }
 
-async function refreshHourlyTargets() {
-  if (hourly.targetsState === 'loading') return;
-  hourly.targetsState = 'loading';
-  renderHourlyTargets();
+async function refreshHourlyTargets(monitor) {
+  if (monitor.targetsState === 'loading') return;
+  monitor.targetsState = 'loading';
+  renderHourlyView(monitor);
   try {
-    const result = await api('/api/hourly-errors/targets');
-    hourly.targets = result.targets;
-    hourly.targetsState = 'ready';
+    const result = await api(`/api/${monitor.view}/targets`);
+    monitor.targets = result.targets;
+    if (!selectedHourlyTarget(monitor)) monitor.selectedTargetId = '';
+    monitor.targetsState = 'ready';
   } catch (error) {
-    hourly.targetsState = 'error';
-    handleError(error,appText('读取试发接收会话','Load test recipients'));
+    monitor.targetsState = 'error';
+    if (monitor === activeHourly()) handleError(error,appText('读取试发接收会话','Load test recipients'));
   } finally {
-    renderHourlyTargets();
+    renderHourlyView(monitor);
   }
 }
 
-function renderHourlyPreview() {
+function renderHourlyPreview(monitor) {
   const output = $('#hourly-report-text');
   const status = $('#hourly-preview-state');
-  output.hidden = !hourly.preview;
-  output.textContent = hourly.preview?.text || '';
-  status.hidden = Boolean(hourly.preview);
-  status.textContent = hourly.previewState === 'loading' ? appText('正在读取 P0 失败任务并生成预览…','Loading failed P0 tasks and generating the preview…')
-    : hourly.previewState === 'error' ? appText('预览未生成，可重试。','Preview unavailable. Try again.')
-    : appText('点击「预览上一小时」加载统计。','Select “Preview last hour” to load statistics.');
-  updateHourlyActions();
+  output.hidden = !monitor.preview;
+  output.textContent = monitor.preview?.text || '';
+  status.hidden = Boolean(monitor.preview);
+  status.textContent = monitor.previewState === 'loading' ? appText('正在读取 P0 任务并生成预览…','Loading P0 tasks and generating the preview…')
+    : monitor.previewState === 'error' ? appText('预览未生成，可重试。','Preview unavailable. Try again.')
+    : monitor.view === 'hourly-errors' ? appText('点击「预览上一小时」加载统计。','Select “Preview last hour” to load statistics.')
+    : appText('点击「预览当前 Pending」查询处理中任务总数。','Select “Preview pending count” to see the current processing total.');
 }
 
-function renderHourlySendState() {
+function renderHourlySendState(monitor) {
   const status = $('#hourly-send-state');
-  status.hidden = hourly.sendState === 'idle';
-  status.textContent = hourly.sendState === 'loading' ? appText('正在向选定会话试发…','Sending a test to the selected recipient…')
-    : hourly.sendState === 'success' ? appText('已试发，请查看 Telegram。','Test sent. Check Telegram.')
+  status.hidden = monitor.sendState === 'idle';
+  status.textContent = monitor.sendState === 'loading' ? appText('正在向选定会话试发…','Sending a test to the selected recipient…')
+    : monitor.sendState === 'success' ? appText('已试发，请查看 Telegram。','Test sent. Check Telegram.')
     : appText('试发未获确认。请先核对 Telegram 聊天记录，再重新预览。','Test delivery was not confirmed. Check the Telegram conversation before generating another preview.');
-  status.classList.toggle('text-danger',hourly.sendState === 'error');
-  status.classList.toggle('text-success',hourly.sendState === 'success');
-  updateHourlyActions();
+  status.classList.toggle('text-danger',monitor.sendState === 'error');
+  status.classList.toggle('text-success',monitor.sendState === 'success');
+}
+
+function renderHourlyView(monitor=activeHourly()) {
+  if (!monitor || monitor !== activeHourly()) return;
+  const pending = monitor.view === 'hourly-pending';
+  $('#hourly-errors-title').textContent = appText(...viewNames[monitor.view]);
+  $('#hourly-description').textContent = pending
+    ? appText('查看当前所有处理中（P0 status=0）任务的总数。','See the total number of tasks currently processing (P0 status 0).')
+    : appText('查看上一完整小时内创建、查询时为失败的任务。统计窗口使用北京时间。','See tasks created in the previous full hour that are currently failed. The report uses Beijing time.');
+  $('#hourly-schedule-hint').textContent = pending
+    ? appText('从下一个北京时间整点开始，每小时向已配置的接收会话发送当时的 Pending 总数。','Starting at the next Beijing hour boundary, send the current pending-task total to configured recipients every hour.')
+    : appText('从下一个北京时间整点开始，向当时已配置的接收会话发送前一完整小时的异常汇总。','Starting at the next Beijing hour boundary, send the previous full hour’s error report to the recipients configured at that time.');
+  $('#hourly-preview-label').textContent = pending ? appText('预览当前 Pending','Preview pending count') : appText('预览上一小时','Preview last hour');
+  $('#hourly-settings-link').textContent = pending ? appText('管理机器人','Manage bots') : appText('管理机器人与 AI 配置','Manage bots and AI settings');
+  $('#hourly-ai-controls').classList.toggle('hidden',pending);
+  renderHourlyTargets(monitor);
+  renderHourlyPreview(monitor);
+  renderHourlySendState(monitor);
+  updateHourlyActions(monitor);
 }
 
 function renderReport(report) {
@@ -578,6 +626,21 @@ function renderReport(report) {
   renderReportView(report);
 }
 
+function estimateText(estimate) {
+  if (estimate?.low == null || estimate?.high == null) return appText('未估算','Unavailable');
+  const low = cnyEstimateFormat.format(Number(estimate.low)), high = cnyEstimateFormat.format(Number(estimate.high));
+  return low === high ? low : `${low}–${high}`;
+}
+
+function estimateCoverage(estimate, total) {
+  const pricedCount = number(estimate?.pricedCount ?? 0), totalCount = number(estimate?.totalCount ?? total);
+  return appText(`已计价 ${pricedCount} / ${totalCount} 单`, `${pricedCount} / ${totalCount} tasks priced`);
+}
+
+function estimateCell(row) {
+  return `<span class="text-nowrap">${escapeHtml(estimateText(row.amountEstimate))}</span><span class="d-block small text-body-secondary text-nowrap">${escapeHtml(estimateCoverage(row.amountEstimate,row.count))}</span>`;
+}
+
 function renderReportView(report) {
   const hasData = Boolean(report);
   $('#setup-banner').classList.toggle('hidden',hasData || Boolean(state.config?.p0ApiKeyConfigured));
@@ -585,9 +648,18 @@ function renderReportView(report) {
   $('#channel-empty').classList.toggle('hidden',Boolean(report?.channels?.length));
   $('#workflow-empty').classList.toggle('hidden',Boolean(report?.workflows?.length));
   const amountsPaused = report?.amountsEnabled !== true;
+  const workflowAmounts = !amountsPaused && report?.amountSource === 'workflow_price_rule';
+  $('#pull-billing-usage').classList.toggle('hidden',!workflowAmounts);
+  const amountHeading = workflowAmounts ? appText('预估金额（元）','Estimate (CNY)') : appText('金额','Amount');
+  $('#daily-amount-heading').textContent = amountHeading;
+  $('#channel-amount-heading').textContent = amountHeading;
+  $('#workflow-amount-heading').classList.toggle('hidden',!workflowAmounts);
+  $('#metric-fee-heading').textContent = workflowAmounts ? appText('最新日预估金额（元）','Latest day estimate (CNY)') : appText('最新日金额','Latest day amount');
   $('#metric-count').textContent = number(report?.latestCount);
-  $('#metric-fee').textContent = money(amountsPaused ? null : report?.latestFee);
-  $('#metric-fee-note').textContent = amountsPaused ? appText('金额暂未统计','Fee tracking is off')
+  $('#metric-fee').classList.toggle('fee-estimate',workflowAmounts);
+  $('#metric-fee').textContent = workflowAmounts ? estimateText(report.latestAmountEstimate) : money(amountsPaused ? null : report?.latestFee);
+  $('#metric-fee-note').textContent = workflowAmounts ? estimateCoverage(report.latestAmountEstimate,report.latestCount)
+    : amountsPaused ? appText('金额暂未统计','Fee tracking is off')
     : report.latestFeeComplete === false || report.latestFee == null ? appText('部分任务未配置单价','Some tasks have no unit price')
     : appText('按成功单数 × 单价汇总','Successful tasks × unit price');
   const byCount = amountsPaused || report?.channelsBy === 'count';
@@ -595,9 +667,12 @@ function renderReportView(report) {
     : appText('最新统计日 · 按金额降序','Latest day · by fee');
   $('#channel-share-heading').textContent = byCount ? appText('单数占比','Task share') : appText('金额占比','Fee share');
   const incompleteFees = Boolean(report && (report.feeComplete === false || Number(report.missingFeeCount) > 0));
-  $('#fee-notice').classList.toggle('hidden',!amountsPaused && !incompleteFees);
+  $('#fee-notice').classList.toggle('hidden',!workflowAmounts && !amountsPaused && !incompleteFees);
   const missingPrices = number(report?.missingFeeCount);
-  $('#fee-notice').textContent = amountsPaused ? appText('金额暂未统计，渠道按单数排名','Fee tracking is off. Channels are ranked by task count.')
+  $('#fee-notice').textContent = workflowAmounts ? appText(
+    `报告期金额预估 ${estimateText(report.amountEstimate)}（人民币） · ${estimateCoverage(report.amountEstimate,report.totalCount)}`,
+    `Report-period estimate ${estimateText(report.amountEstimate)} (CNY) · ${estimateCoverage(report.amountEstimate,report.totalCount)}`)
+    : amountsPaused ? appText('金额暂未统计，渠道按单数排名','Fee tracking is off. Channels are ranked by task count.')
     : incompleteFees ? appText(
       `${Number(report.missingFeeCount) > 0 ? `${missingPrices} 单未配置单价` : '部分任务未配置单价'}，金额未统计，单数统计正常。${byCount ? '渠道按单数排名。' : ''}`,
       `${Number(report.missingFeeCount) > 0 ? `Tasks without a unit price: ${missingPrices}.` : 'Some tasks have no unit price.'} Fee totals are unavailable.${byCount ? ' Channels are ranked by task count.' : ''}`
@@ -606,9 +681,9 @@ function renderReportView(report) {
   $('#metric-count-note').textContent = report ? appText(`${displayDate(report.endDate)} · 成功任务`,`${displayDate(report.endDate)} · Successful tasks`)
     : appText('等待拉取数据','Waiting for data');
   $('#data-period').textContent = report ? `${displayDate(report.startDate)} — ${displayDate(report.endDate)}` : '—';
-  $('#daily-rows').innerHTML = (report?.days || []).map((day) => `<tr><td>${escapeHtml(displayDate(day.date))}<span class="small text-body-secondary ms-2">${escapeHtml(day.date?.slice(0,4))}</span></td><td class="text-end">${number(day.count)}</td><td class="text-end">${money(amountsPaused ? null : day.fee)}</td><td class="text-end"><span class="badge text-bg-success fw-normal">${appText('远程缓存','Cached')}</span></td></tr>`).join('');
-  $('#channel-rows').innerHTML = (report?.channels || []).slice(0,10).map((row,index) => `<tr><td title="${escapeHtml(row.name)}"><span class="badge ${index<3?'text-bg-primary':'text-bg-light border'} me-2 fw-normal">${index+1}</span>${escapeHtml(row.name)}</td><td class="text-end">${number(row.count)}</td><td class="text-end">${money(amountsPaused ? null : row.fee)}</td><td class="text-end text-body-secondary">${Number(row.share || 0).toFixed(1)}%</td></tr>`).join('');
-  $('#workflow-rows').innerHTML = (report?.workflows || []).slice(0,10).map((row,index) => `<tr><td title="${escapeHtml(row.name)}"><span class="badge ${index<3?'text-bg-primary':'text-bg-light border'} me-2 fw-normal">${index+1}</span>${escapeHtml(row.name)}</td><td class="text-end">${number(row.count)}</td><td class="text-end text-body-secondary">${Number(row.share || 0).toFixed(1)}%</td></tr>`).join('');
+  $('#daily-rows').innerHTML = (report?.days || []).map((day) => `<tr><td>${escapeHtml(displayDate(day.date))}<span class="small text-body-secondary ms-2">${escapeHtml(day.date?.slice(0,4))}</span></td><td class="text-end">${number(day.count)}</td><td class="text-end">${workflowAmounts ? estimateCell(day) : money(amountsPaused ? null : day.fee)}</td><td class="text-end"><span class="badge text-bg-success fw-normal">${appText('远程缓存','Cached')}</span></td></tr>`).join('');
+  $('#channel-rows').innerHTML = (report?.channels || []).slice(0,10).map((row,index) => `<tr><td title="${escapeHtml(row.name)}"><span class="badge ${index<3?'text-bg-primary':'text-bg-light border'} me-2 fw-normal">${index+1}</span>${escapeHtml(row.name)}</td><td class="text-end">${number(row.count)}</td><td class="text-end">${workflowAmounts ? estimateCell(row) : money(amountsPaused ? null : row.fee)}</td><td class="text-end text-body-secondary">${Number(row.share || 0).toFixed(1)}%</td></tr>`).join('');
+  $('#workflow-rows').innerHTML = (report?.workflows || []).slice(0,10).map((row,index) => `<tr><td title="${escapeHtml(row.name)}"><span class="badge ${index<3?'text-bg-primary':'text-bg-light border'} me-2 fw-normal">${index+1}</span>${escapeHtml(row.name)}</td><td class="text-end">${number(row.count)}</td>${workflowAmounts ? `<td class="text-end">${estimateCell(row)}</td>` : ''}<td class="text-end text-body-secondary">${Number(row.share || 0).toFixed(1)}%</td></tr>`).join('');
   renderAiPreview();
   $('#preview-clock').textContent = report ? new Intl.DateTimeFormat(window.AppLanguage.locale(),{timeZone:state.config?.timezone || 'Asia/Shanghai',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date())
     : appText('预览','Preview');
@@ -783,6 +858,7 @@ function configPayload(includeBots=true) {
   if (!Number.isInteger(payload.p0MaxAttempts) || payload.p0MaxAttempts < 1 || payload.p0MaxAttempts > 50) throw new Error(appText('每页最多尝试次数应为 1–50 之间的整数。','Enter a whole number from 1 to 50 for page attempts.'));
   payload.scheduleEnabled = form.elements.scheduleEnabled.checked;
   payload.hourlyErrorEnabled = form.elements.hourlyErrorEnabled.checked;
+  payload.hourlyPendingEnabled = form.elements.hourlyPendingEnabled.checked;
   payload.llmEnabled = form.elements.llmEnabled.checked;
   payload.llmTimeoutSeconds = Number(form.elements.llmTimeoutSeconds.value);
   if (!Number.isInteger(payload.llmTimeoutSeconds) || payload.llmTimeoutSeconds < 5 || payload.llmTimeoutSeconds > 300) throw new Error(appText('模型生成时限应为 5–300 秒之间的整数。','Enter a whole number from 5 to 300 seconds for the model timeout.'));
@@ -864,6 +940,23 @@ function updatePriceCount() {
   catch {$('#price-map-count').textContent = appText('待校验','Check JSON');}
 }
 
+function renderWorkflowPriceSummary() {
+  const summary = $('#workflow-price-summary');
+  if (pendingWorkflowPrices) {
+    const rules = Object.values(pendingWorkflowPrices.workflowPriceRules);
+    const skuCount = rules.reduce((count, rule) => count + Object.keys(rule.prices).length,0);
+    summary.textContent = appText(
+      `待保存 · ${pendingWorkflowPrices.workflowPriceDate} · ${rules.length} 个工作流 · ${skuCount} 个档位`,
+      `Pending save · ${pendingWorkflowPrices.workflowPriceDate} · ${rules.length} workflows · ${skuCount} tiers`);
+    return;
+  }
+  const {workflowCount,skuCount,date} = workflowPriceSummary || {};
+  summary.textContent = workflowCount ? appText(
+    `已导入 · ${date || '日期未标注'} · ${workflowCount} 个工作流 · ${skuCount} 个档位`,
+    `Imported · ${date || 'No date'} · ${workflowCount} workflows · ${skuCount} tiers`)
+    : appText('尚未导入工作流价目。','No workflow catalog imported.');
+}
+
 function renderMappings(mappings) {
   $('#channel-map').value=JSON.stringify(mappings.channelNames || {},null,2);
   $('#workflow-map').value=JSON.stringify(mappings.workflowNames || {},null,2);
@@ -871,6 +964,8 @@ function renderMappings(mappings) {
   $('#workflow-map-count').textContent=Object.keys(mappings.workflowNames || {}).length;
   $('#price-map').value=JSON.stringify(mappings.taskTypePrices || {},null,2);
   $('#amounts-enabled').checked=Boolean(mappings.amountsEnabled);
+  workflowPriceSummary = mappings.workflowPriceSummary || null;
+  renderWorkflowPriceSummary();
   updatePriceCount();
 }
 
@@ -944,90 +1039,124 @@ $('#config-form').addEventListener('submit',(event) => {
     if (overviewOpened) await loadReport({silent:true});
   },['正在保存','Saving…']);
 });
-$('#hourly-enabled').addEventListener('change',updateHourlyActions);
+$('#hourly-enabled').addEventListener('change',(event) => {
+  const monitor = activeHourly();
+  if (!monitor) return;
+  monitor.enabledDraft = event.target.checked;
+  updateHourlyActions(monitor);
+});
 $('#hourly-schedule-form').addEventListener('submit',async(event) => {
   event.preventDefault();
-  if ($('#hourly-save').disabled) return;
-  hourly.saving = true;
-  updateHourlyActions();
+  const monitor = activeHourly();
+  if (!monitor || $('#hourly-save').disabled) return;
+  const enabledKey = monitor.enabledKey;
+  monitor.saving = true;
+  updateHourlyActions(monitor);
   try {
-    const {hourlyErrorEnabled} = await api('/api/config',{
-      method:'PUT',body:JSON.stringify({hourlyErrorEnabled:$('#hourly-enabled').checked})
+    const result = await api('/api/config',{
+      method:'PUT',body:JSON.stringify({[enabledKey]:monitor.enabledDraft})
     });
-    state.config = {...state.config,hourlyErrorEnabled};
-    $('#config-form').elements.hourlyErrorEnabled.checked = Boolean(hourlyErrorEnabled);
-    syncHourlyConfig();
-    toast(appText('小时推送配置已保存。','Hourly delivery settings saved.'));
+    state.config = {...state.config,[enabledKey]:result[enabledKey]};
+    $('#config-form').elements[enabledKey].checked = Boolean(result[enabledKey]);
+    monitor.enabledDraft = null;
+    if (monitor === activeHourly()) toast(appText('小时推送配置已保存。','Hourly delivery settings saved.'));
   } catch (error) {
-    handleError(error,appText('保存小时推送配置','Save hourly delivery settings'));
+    if (monitor === activeHourly()) handleError(error,appText('保存小时推送配置','Save hourly delivery settings'));
   } finally {
-    hourly.saving = false;
-    updateHourlyActions();
+    monitor.saving = false;
+    renderHourlyView(monitor);
   }
 });
-$('#hourly-refresh-targets').addEventListener('click',refreshHourlyTargets);
-$('#hourly-target').addEventListener('change',() => {
-  if (hourly.sendState !== 'loading') hourly.sendState = 'idle';
-  renderHourlySendState();
+$('#hourly-refresh-targets').addEventListener('click',() => {
+  const monitor = activeHourly();
+  if (monitor) void refreshHourlyTargets(monitor);
 });
-$('#hourly-include-ai').addEventListener('change',(event) => {hourly.includeAi = event.target.checked;});
+$('#hourly-target').addEventListener('change',(event) => {
+  const monitor = activeHourly();
+  if (!monitor) return;
+  monitor.selectedTargetId = event.target.value;
+  if (monitor.sendState !== 'loading') monitor.sendState = 'idle';
+  renderHourlySendState(monitor);
+  updateHourlyActions(monitor);
+});
+$('#hourly-include-ai').addEventListener('change',(event) => {
+  const monitor = activeHourly();
+  if (monitor?.supportsAi) monitor.includeAi = event.target.checked;
+});
 $('#hourly-preview').addEventListener('click',async() => {
-  if ($('#hourly-preview').disabled) return;
-  const includeAi = hourlyAiReady() && $('#hourly-include-ai').checked;
-  hourly.preview = null;
-  hourly.previewState = 'loading';
-  hourly.sendState = 'idle';
-  hourly.attemptedTargets.clear();
-  renderHourlyPreview();
-  renderHourlySendState();
+  const monitor = activeHourly();
+  if (!monitor || $('#hourly-preview').disabled) return;
+  const body = monitor.supportsAi ? {includeAi:hourlyAiReady(monitor) && (monitor.includeAi ?? true)} : {};
+  monitor.preview = null;
+  monitor.previewState = 'loading';
+  monitor.sendState = 'idle';
+  monitor.attemptedTargets.clear();
+  renderHourlyView(monitor);
   try {
-    hourly.preview = await api('/api/hourly-errors/preview',{
-      method:'POST',body:JSON.stringify({includeAi}),timeoutMs:150000
+    monitor.preview = await api(`/api/${monitor.view}/preview`,{
+      method:'POST',body:JSON.stringify(body),timeoutMs:150000
     });
-    hourly.previewState = 'ready';
+    monitor.previewState = 'ready';
   } catch (error) {
-    hourly.previewState = 'error';
-    handleError(error,appText('生成小时汇总预览','Preview hourly errors'));
+    monitor.previewState = 'error';
+    if (monitor === activeHourly()) handleError(error,appText('生成小时汇总预览','Preview hourly report'));
   } finally {
-    renderHourlyPreview();
+    renderHourlyView(monitor);
   }
 });
-$('#hourly-copy').addEventListener('click',() => withButton('#hourly-copy',async () => {
-  if (!hourly.preview) return;
-  await copyText(hourly.preview.text);
-  toast(appText('报表已复制。','Report copied.'));
-}));
+$('#hourly-copy').addEventListener('click',async () => {
+  const monitor = activeHourly();
+  if (!monitor?.preview) return;
+  try {
+    await copyText(monitor.preview.text);
+    if (monitor === activeHourly()) toast(appText('报表已复制。','Report copied.'));
+  } catch (error) {
+    if (monitor === activeHourly()) handleError(error,appText('复制小时汇总','Copy hourly report'));
+  }
+});
 $('#hourly-send-form').addEventListener('submit',(event) => {
   event.preventDefault();
-  const target = selectedHourlyTarget();
-  if ($('#hourly-send').disabled || !hourly.preview || !target) return;
-  hourly.confirmation = {previewId:hourly.preview.id,targetId:target.id};
+  const monitor = activeHourly();
+  if (!monitor?.preview || $('#hourly-send').disabled) return;
+  const target = selectedHourlyTarget(monitor);
+  if (!target) return;
+  hourlyConfirmation = {monitor,request:{previewId:monitor.preview.id,targetId:target.id}};
   $('#hourly-confirm-target').textContent = hourlyTargetLabel(target);
-  $('#hourly-confirm-period').textContent = hourlyPeriod(hourly.preview);
+  $('#hourly-confirm-period').textContent = hourlyConfirmationTime(monitor);
   $('#hourly-send-dialog').showModal();
 });
-$('#hourly-send-dialog').addEventListener('close',() => {hourly.confirmation = null;});
+$('#hourly-send-dialog').addEventListener('close',(event) => {
+  if (!event.target.open) hourlyConfirmation = null;
+});
 $('#hourly-confirm-send').addEventListener('click',async () => {
-  const request = hourly.confirmation;
-  if (!request || hourly.sendState === 'loading') return;
+  if (!hourlyConfirmation) return;
+  const {monitor,request} = hourlyConfirmation;
+  if (monitor !== activeHourly() || monitor.sendState === 'loading' || monitor.attemptedTargets.has(request.targetId)) return;
+  hourlyConfirmation = null;
   $('#hourly-send-dialog').close();
-  hourly.attemptedTargets.add(request.targetId);
-  hourly.sendState = 'loading';
-  renderHourlySendState();
+  monitor.attemptedTargets.add(request.targetId);
+  monitor.sendState = 'loading';
+  renderHourlyView(monitor);
   try {
-    await api('/api/hourly-errors/send',{method:'POST',body:JSON.stringify(request),timeoutMs:180000});
-    hourly.sendState = 'success';
+    await api(`/api/${monitor.view}/send`,{method:'POST',body:JSON.stringify(request),timeoutMs:180000});
+    monitor.sendState = 'success';
   } catch(error) {
-    hourly.sendState = 'error';
-    handleError(error,appText('试发 Telegram 小时报表','Send hourly Telegram test'));
+    monitor.sendState = 'error';
+    if (monitor === activeHourly()) handleError(error,appText('试发 Telegram 小时报表','Send hourly Telegram test'));
   } finally {
-    renderHourlySendState();
+    renderHourlyView(monitor);
   }
 });
 $('#mapping-form').addEventListener('submit',(event) => {
   event.preventDefault();
   withButton('#save-mappings',async () => {
-    const result=await api('/api/mappings',{method:'PUT',body:JSON.stringify(mappingPayload())});
+    const importControl = $('#import-workflow-prices');
+    const payload = {...mappingPayload(),...pendingWorkflowPrices};
+    importControl.disabled = true;
+    let result;
+    try {result=await api('/api/mappings',{method:'PUT',body:JSON.stringify(payload)});}
+    finally {importControl.disabled = false;}
+    pendingWorkflowPrices = null;
     renderMappings(result);state.summary=null;
     if (state.config) state.config={...state.config,amountsEnabled:Boolean(result.amountsEnabled)};
     try {const config=await api('/api/config');if(state.config) state.config={...state.config,amountsEnabled:Boolean(config.amountsEnabled)};}
@@ -1036,10 +1165,16 @@ $('#mapping-form').addEventListener('submit',(event) => {
     toast(appText('映射配置已保存。','Mappings saved.'));
   },['正在保存','Saving…']);
 });
-$('#pull-button').addEventListener('click',() => withButton('#pull-button',async () => {
-  await api('/api/pull',{method:'POST',body:JSON.stringify({endDate:$('#end-date').value,force:false})});
-  state.startedJob = true;toast(appText('已开始拉取，缺失的历史日期会自动补齐。','Refresh started. Missing report days will be filled in.'));await refreshStatus();
-},['提交任务','Starting…']));
+for (const [buttonId,force] of [['#pull-button',false],['#pull-billing-usage',true]]) {
+  $(buttonId).addEventListener('click',() => withButton(buttonId,async () => {
+    updateActions();
+    await api('/api/pull',{method:'POST',body:JSON.stringify({endDate:$('#end-date').value,force})});
+    state.startedJob = true;
+    toast(force ? appText('已开始补拉所选日期的计费用量。','Fetching billing usage for the selected date.')
+      : appText('已开始拉取，缺失的历史日期会自动补齐。','Refresh started. Missing report days will be filled in.'));
+    await refreshStatus();
+  },['提交任务','Starting…']));
+}
 $('#end-date').addEventListener('change',() => loadReport());
 $('#test-p0').addEventListener('click',() => withButton('#test-p0',async () => {
   const result = await api('/api/test/p0',{method:'POST',body:JSON.stringify(configPayload(false))});
@@ -1154,6 +1289,28 @@ for(const [inputId,textareaId,labels,key] of [['import-channels','channel-map',[
   });
 }
 $('#price-map').addEventListener('input',updatePriceCount);
+$('#import-workflow-prices').addEventListener('change',async(event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  try {
+    if (file.size>2*1024*1024) throw new Error(appText('价目文件不能超过 2 MB。','Catalog files must be 2 MB or smaller.'));
+    const catalog = parsePriceJson(await file.text());
+    const rules = catalog?.workflowPriceRules;
+    const date = catalog?.workflowPriceDate;
+    const dateValue = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Date(`${date}T00:00:00Z`) : null;
+    if (!rules || typeof rules !== 'object' || Array.isArray(rules) || Object.keys(rules).length === 0 ||
+        !Object.values(rules).every(rule => rule?.prices && typeof rule.prices === 'object' && !Array.isArray(rule.prices) && Object.keys(rule.prices).length) ||
+        !dateValue || !Number.isFinite(dateValue.getTime()) || dateValue.toISOString().slice(0,10) !== date) {
+      throw new Error(appText('价目 JSON 需要有效的 workflowPriceRules 和 workflowPriceDate。', 'Catalog JSON requires valid workflowPriceRules and workflowPriceDate fields.'));
+    }
+    pendingWorkflowPrices = {workflowPriceRules:rules,workflowPriceDate:date};
+    $('#amounts-enabled').checked = true;
+    renderWorkflowPriceSummary();
+    toast(appText('价目已载入，请保存映射配置。','Catalog loaded. Save the mappings to apply it.'));
+  } catch(error) {
+    handleError(error instanceof SyntaxError ? new Error(appText('文件不是有效的 JSON。','The file is not valid JSON.')) : error,appText('导入工作流价目','Import workflow billing catalog'));
+  } finally {event.target.value='';}
+});
 $('#export-prices').addEventListener('click',() => {
   try {downloadJson('aiapi-task-prices.json',{amountsEnabled:$('#amounts-enabled').checked,taskTypePrices:parsePriceMap($('#price-map').value)});}
   catch(error) {handleError(error,appText('导出单价映射','Export unit prices'));}
@@ -1202,15 +1359,15 @@ window.addEventListener('app-language-change',() => {
   renderReportView(state.report);
   if (state.status) renderStatusView(state.status);
   if (state.report && $('#send-dialog').classList.contains('show')) renderSendDialog(selectedTargets());
-  renderHourlyTargets();
-  renderHourlyPreview();
-  renderHourlySendState();
-  if ($('#hourly-send-dialog').open && hourly.confirmation && hourly.preview) {
-    const target = hourly.targets.find((item) => item.id === hourly.confirmation.targetId);
+  renderHourlyView();
+  if ($('#hourly-send-dialog').open && hourlyConfirmation?.monitor.preview) {
+    const {monitor,request} = hourlyConfirmation;
+    const target = monitor.targets.find((item) => item.id === request.targetId);
     if (target) $('#hourly-confirm-target').textContent = hourlyTargetLabel(target);
-    $('#hourly-confirm-period').textContent = hourlyPeriod(hourly.preview);
+    $('#hourly-confirm-period').textContent = hourlyConfirmationTime(monitor);
   }
   updatePriceCount();
+  renderWorkflowPriceSummary();
   renderErrorMessage();
   $('#toast').classList.add('hidden');
 });
@@ -1224,7 +1381,6 @@ async function initialize() {
 }
 
 $('#end-date').value=yesterday();
-renderHourlyTargets();renderHourlyPreview();renderHourlySendState();
 setView();initialize();
 setInterval(() => {if(document.visibilityState==='visible') refreshStatus().catch(() => {});},3000);
 document.addEventListener('visibilitychange',() => {if(document.visibilityState==='visible') refreshStatus().catch(() => {});});

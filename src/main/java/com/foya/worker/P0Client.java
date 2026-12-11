@@ -42,8 +42,14 @@ public final class P0Client {
                 .followRedirects(HttpClient.Redirect.NEVER).build();
     }
 
-    public record Task(String id, String hashKey, String taskType, BigDecimal fee, Instant createdAt, String feeWarning) {
-        public Task(String id, String hashKey, String taskType, BigDecimal fee, Instant createdAt) { this(id, hashKey, taskType, fee, createdAt, null); }
+    public record Task(String id, String hashKey, String taskType, BigDecimal fee, Instant createdAt, String feeWarning,
+                       DailyStats.Billing billing) {
+        public Task(String id, String hashKey, String taskType, BigDecimal fee, Instant createdAt, String feeWarning) {
+            this(id, hashKey, taskType, fee, createdAt, feeWarning, null);
+        }
+        public Task(String id, String hashKey, String taskType, BigDecimal fee, Instant createdAt) {
+            this(id, hashKey, taskType, fee, createdAt, null);
+        }
     }
     record Page(List<Task> tasks, Long total, Boolean hasMore) {}
 
@@ -97,6 +103,10 @@ public final class P0Client {
             for (String value : List.of(task.id() == null ? "" : task.id(), task.hashKey(), task.taskType(),
                     task.fee() == null ? "<unknown-fee>" : task.fee().stripTrailingZeros().toPlainString(), task.createdAt() == null ? "" : task.createdAt().toString()))
                 row.append(value.length()).append(':').append(value);
+            if (task.billing() != null) {
+                String value = Json.MAPPER.writeValueAsString(task.billing());
+                row.append(value.length()).append(':').append(value);
+            }
             rows.add(row.toString());
         }
         Collections.sort(rows); // A repeated page reordered by the server is still the same page.
@@ -271,7 +281,7 @@ public final class P0Client {
             if (rawTime != null) createdAt = parseTime(rawTime, zone);
             if (id == null && createdAt == null)
                 throw new IOException("任务缺少 id/task_id 或创建时间，无法校验小时边界和重复记录");
-            tasks.add(new Task(id, hash, type, fee, createdAt, feeWarning));
+            tasks.add(new Task(id, hash, type, fee, createdAt, feeWarning, P0BillingUsage.read(row)));
         }
         return new Page(tasks, total, more);
     }
