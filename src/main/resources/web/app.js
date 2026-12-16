@@ -168,6 +168,14 @@ async function api(path, options={}) {
       if (controller.signal.aborted) throw error;
       throw diagnosticError(appText('无法连接后台服务，请检查服务是否运行。','Could not connect to the server. Check that the service is running.'),path,options);
     }
+    if (response.status === 401 && path.startsWith('/api/')) {
+      location.replace('/login');
+      throw new DOMException(appText('请重新登录。','Please sign in again.'),'AbortError');
+    }
+    if (response.ok && path === '/api/config' && (options.method || 'GET') === 'GET') {
+      $('#logout').hidden = response.headers.get('X-Foya-Authenticated') !== 'true';
+    }
+    if (response.ok && path === '/api/logout') return;
     let data;
     try {data = await response.json();}
     catch(error) {
@@ -714,7 +722,7 @@ function renderReportView(report) {
   $('#metric-count-note').textContent = report ? appText(`${displayDate(report.endDate)} · 成功任务`,`${displayDate(report.endDate)} · Successful tasks`)
     : appText('等待拉取数据','Waiting for data');
   $('#data-period').textContent = report ? `${displayDate(report.startDate)} — ${displayDate(report.endDate)}` : '—';
-  $('#daily-rows').innerHTML = (report?.days || []).map((day) => `<tr><td>${escapeHtml(displayDate(day.date))}<span class="small text-body-secondary ms-2">${escapeHtml(day.date?.slice(0,4))}</span></td><td class="text-end">${number(day.count)}</td><td class="text-end">${workflowAmounts ? estimateCell(day) : money(amountsPaused ? null : day.fee)}</td><td class="text-end"><span class="badge text-bg-success fw-normal">${appText('远程缓存','Cached')}</span></td></tr>`).join('');
+  $('#daily-rows').innerHTML = (report?.days || []).map((day) => `<tr><td>${escapeHtml(displayDate(day.date))}<span class="small text-body-secondary ms-2">${escapeHtml(day.date?.slice(0,4))}</span></td><td class="text-end">${number(day.count)}</td><td class="text-end">${workflowAmounts ? estimateCell(day) : money(amountsPaused ? null : day.fee)}</td><td class="text-end"><span class="badge text-bg-success fw-normal">${appText('已保存','Saved')}</span></td></tr>`).join('');
   $('#channel-rows').innerHTML = (report?.channels || []).slice(0,10).map((row,index) => `<tr><td title="${escapeHtml(row.name)}"><span class="badge ${index<3?'text-bg-primary':'text-bg-light border'} me-2 fw-normal">${index+1}</span>${escapeHtml(row.name)}</td><td class="text-end">${number(row.count)}</td><td class="text-end">${workflowAmounts ? estimateCell(row) : money(amountsPaused ? null : row.fee)}</td><td class="text-end text-body-secondary">${Number(row.share || 0).toFixed(1)}%</td></tr>`).join('');
   $('#workflow-rows').innerHTML = (report?.workflows || []).slice(0,10).map((row,index) => `<tr><td title="${escapeHtml(row.name)}"><span class="badge ${index<3?'text-bg-primary':'text-bg-light border'} me-2 fw-normal">${index+1}</span>${escapeHtml(row.name)}</td><td class="text-end">${number(row.count)}</td>${workflowAmounts ? `<td class="text-end">${estimateCell(row)}</td>` : ''}<td class="text-end text-body-secondary">${Number(row.share || 0).toFixed(1)}%</td></tr>`).join('');
   renderAiPreview();
@@ -764,7 +772,7 @@ async function loadReport({silent=false}={}) {
     if (sequence !== reportSequence) return;
     if (error.status === 409) {
       renderReport(null);
-      if (!silent) toast(appText('所选日期还没有完整远程缓存，请点击「刷新统计」。','The selected date is missing cached data. Refresh statistics and try again.'));
+      if (!silent) toast(appText('所选日期的统计数据不完整，请点击「刷新统计」。','Data for the selected date is incomplete. Refresh statistics and try again.'));
     } else {
       showPersistentError(error,appText('读取报表','Load report'));
       if (!silent) toast(displayServerMessage(error.message,'Could not load the report. See error details.'),true);
@@ -790,7 +798,7 @@ function englishJobMessage(job, fallback) {
   const progress = job?.progress;
   if (progress?.date && progress.completedHours != null && progress.totalHours != null)
     return `${progress.date} · ${progress.completedHours}/${progress.totalHours} hours complete · ${progress.requests} requests`;
-  if (progress?.date) return `Checking cache for ${progress.date}`;
+  if (progress?.date) return `Checking saved data for ${progress.date}`;
   if (job?.message?.startsWith('正在生成 AI')) return 'Generating AI summary';
   if (job?.message?.startsWith('正在发送：')) return `Sending to ${job.message.slice('正在发送：'.length)}`;
   return fallback;
@@ -807,7 +815,7 @@ function logMessage(message) {
   };
   if (Object.hasOwn(labels,message)) return labels[message];
   const cached = /^统计缓存已就绪：(\d{4}-\d{2}-\d{2}) 至 (\d{4}-\d{2}-\d{2})$/.exec(message);
-  return cached ? `Statistics cached for ${cached[1]} to ${cached[2]}` : message;
+  return cached ? `Statistics ready for ${cached[1]} to ${cached[2]}` : message;
 }
 
 function renderStatusView(status) {
@@ -825,10 +833,10 @@ function renderStatusView(status) {
   $('#next-run').textContent = status.nextRun ? formatTime(status.nextRun) : state.config?.scheduleEnabled
     ? appText('等待下次计划','Waiting for the next run') : appText('未启用','Disabled');
   $('#cache-dates').classList.toggle('text-danger',Boolean(cacheError));
-  if (cacheError) $('#cache-dates').textContent = appText('远程缓存目录读取失败，请查看错误详情。','Could not read cache dates. See error details.');
+  if (cacheError) $('#cache-dates').textContent = appText('无法从 PostgreSQL 读取统计日期，请查看错误详情。','Could not load dates from PostgreSQL. See error details.');
   else $('#cache-dates').innerHTML = cacheDays.length
     ? [...cacheDays].sort().reverse().map((date) => `<span class="badge text-bg-light border fw-normal">${escapeHtml(date)}</span>`).join('')
-    : `<span class="small text-body-secondary">${appText('暂无远程缓存','No cached dates')}</span>`;
+    : `<span class="small text-body-secondary">${appText('暂无已保存的每日统计','No daily statistics saved yet')}</span>`;
   const logs = status.logs || [];
   $('#logs-empty').classList.toggle('hidden',logs.length > 0);
   $('#log-rows').innerHTML = [...logs].sort((a,b) => String(b.time || '').localeCompare(String(a.time || ''))).map((log) => {
@@ -850,7 +858,7 @@ function renderStatus(status) {
   if (cacheError && state.cacheErrorSignature !== cacheError) {
     state.cacheErrorSignature = cacheError;
     const error = diagnosticError(cacheError,'/api/status',{method:'GET'});
-    const context = appText('读取远程缓存','Load cache dates');
+    const context = appText('读取已保存的统计日期','Load saved dates');
     error.diagnostics.step = context;
     showPersistentError(error,context);
   } else if (!cacheError) state.cacheErrorSignature = null;
@@ -1425,6 +1433,10 @@ $('#import-prices').addEventListener('change',async(event) => {
   } catch(error) {handleError(error instanceof SyntaxError ? new Error(appText('文件不是有效的 JSON。','The file is not valid JSON.')) : error,appText('导入单价映射','Import unit prices'));}
   finally {event.target.value='';}
 });
+$('#logout').addEventListener('click',() => withButton('#logout',async () => {
+  await api('/api/logout',{method:'POST'});
+  location.replace('/login');
+}));
 $('#copy-error').addEventListener('click',async () => {
   if (!state.persistentError) return;
   try {await copyText(state.persistentError.text);toast(appText('脱敏错误详情已复制，可直接粘贴反馈。','Redacted error details copied.'));}

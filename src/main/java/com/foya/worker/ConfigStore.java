@@ -3,8 +3,9 @@ package com.foya.worker;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.foya.worker.persistence.FileStateStore;
+import com.foya.worker.persistence.StateStore;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
@@ -12,15 +13,21 @@ import java.util.Map;
 import java.util.UUID;
 
 public final class ConfigStore {
-    private final Path file;
+    private final StateStore documents;
     private AppConfig stored;
     private long hourlyScheduleRevision;
     private long hourlyPendingScheduleRevision;
     public ConfigStore(Path dataDirectory) throws IOException {
-        FilesSupport.privateDirectory(dataDirectory);
-        file = dataDirectory.resolve("config.json");
-        stored = Files.exists(file) ? Json.MAPPER.readValue(Files.readAllBytes(file), AppConfig.class) : new AppConfig();
-        snapshot().validate();
+        this(new FileStateStore(dataDirectory));
+    }
+    public ConfigStore(StateStore documents) throws IOException {
+        this.documents = documents;
+        byte[] bytes = documents.read(StateStore.CONFIG);
+        stored = bytes == null ? new AppConfig() : Json.MAPPER.readValue(bytes, AppConfig.class);
+        validateStored(stored);
+    }
+    public static void validateStored(AppConfig config) {
+        effective(config).validate();
     }
     public synchronized AppConfig snapshot() { return effective(stored); }
     synchronized long hourlyScheduleRevision() { return hourlyScheduleRevision; }
@@ -139,7 +146,7 @@ public final class ConfigStore {
         for (TelegramBotConfig bot : stored.telegramBots) bots.put(bot.id, bot);
         if (bots.isEmpty() && !stored.telegramBotsExplicitlyConfigured
                 && (!stored.telegramBotToken.isBlank() || !stored.telegramChatId.isBlank() || hasEnv("TELEGRAM_BOT_TOKEN"))) {
-            // Preserve stored credentials only. Environment secrets are reapplied at runtime, never copied to disk.
+            // Environment secrets are reapplied at runtime and never persisted.
             TelegramBotConfig legacy = legacyBot(stored); bots.put(legacy.id, legacy);
         }
         return bots;
@@ -194,7 +201,7 @@ public final class ConfigStore {
     public synchronized Map<String,Object> update(JsonNode input) throws IOException {
         AppConfig next = merged(input);
         effective(next).validate();
-        FilesSupport.writeJson(file, next);
+        documents.write(StateStore.CONFIG, next);
         if (stored.hourlyErrorEnabled != next.hourlyErrorEnabled) hourlyScheduleRevision++;
         if (stored.hourlyPendingEnabled != next.hourlyPendingEnabled) hourlyPendingScheduleRevision++;
         stored = next;
@@ -208,5 +215,13 @@ public final class ConfigStore {
                 "taskTypePrices", prices, "amountsEnabled", stored.amountsEnabled,
                 "workflowPriceSummary", Map.of("workflowCount", stored.workflowPriceRules.size(), "skuCount", skuCount,
                         "date", stored.workflowPriceDate));
+    }
+
+    public String redactSecrets(String message) {
+        AppConfig config = snapshot();
+        List<String> secrets = new java.util.ArrayList<>(List.of(config.p0ApiKey, config.llmApiKey, config.telegramBotToken));
+        config.telegramBots.forEach(bot -> secrets.add(bot.token));
+        for (String secret : secrets) if (secret != null && !secret.isBlank()) message = message.replace(secret, "[已隐藏]");
+        return message;
     }
 }

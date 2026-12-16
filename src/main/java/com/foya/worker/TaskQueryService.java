@@ -45,7 +45,7 @@ public final class TaskQueryService {
     public TaskQueryService() {
         this(Duration.ofSeconds(20), Duration.ofMinutes(6), System.getenv("P0_UUID_API_KEY"), P0_PUBLIC_ORIGIN, P0_LIST_ENDPOINT);
     }
-    TaskQueryService(Duration budget) { this(budget, System.getenv("P0_UUID_API_KEY"), P0_PUBLIC_ORIGIN); }
+    public TaskQueryService(Duration budget) { this(budget, System.getenv("P0_UUID_API_KEY"), P0_PUBLIC_ORIGIN); }
     TaskQueryService(Duration budget, String uuidApiKey, URI uuidApiOrigin) {
         this(budget, budget, uuidApiKey, uuidApiOrigin, P0_LIST_ENDPOINT);
     }

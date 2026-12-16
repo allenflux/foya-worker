@@ -1,0 +1,15 @@
+[Unit]
+Description=Back up and verify the Foya Worker PostgreSQL database
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/root/foya-worker
+ExecStart=/root/foya-worker/deploy/backup.sh
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+Nice=10
+TimeoutStartSec=1h

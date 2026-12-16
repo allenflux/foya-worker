@@ -1,23 +1,62 @@
 services:
-  aiapi-stat:
-    build: .
-    image: foya-worker:local
+  postgres:
+    image: postgres:16-alpine
     restart: unless-stopped
-    init: true
-    ports:
-      - "${FOYA_HTTP_BIND:-0.0.0.0}:${FOYA_PORT:-8080}:8080"
     environment:
-      LLM_API_KEY: ${LLM_API_KEY:-}
-      P0_UUID_API_KEY: ${P0_UUID_API_KEY:-}
-      TZ: Asia/Shanghai
+      POSTGRES_DB: foya_worker
+      POSTGRES_PASSWORD: ${FOYA_POSTGRES_PASSWORD:?set FOYA_POSTGRES_PASSWORD in .env}
+      FOYA_DB_PASSWORD: ${FOYA_DB_PASSWORD:?set FOYA_DB_PASSWORD in .env}
     volumes:
-      - aiapi-data:/app/data
-    stop_grace_period: 30s
+      - pg-data:/var/lib/postgresql/data
+      - ./deploy/01-worker.sql:/docker-entrypoint-initdb.d/01-worker.sql:ro
+    networks: [database]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d foya_worker"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    stop_grace_period: 60s
     logging:
       driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+      options: { max-size: "10m", max-file: "3" }
+
+  aiapi-stat:
+    build: .
+    image: ${FOYA_IMAGE:-foya-worker:local}
+    restart: unless-stopped
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [default, database]
+    ports:
+      - "${FOYA_HTTP_BIND:-127.0.0.1}:${FOYA_PORT:-8080}:8080"
+    environment:
+      FOYA_DB_URL: jdbc:postgresql://postgres:5432/foya_worker
+      FOYA_DB_USER: foya
+      FOYA_DB_PASSWORD: ${FOYA_DB_PASSWORD:?set FOYA_DB_PASSWORD in .env}
+      FOYA_ADMIN_USER: ${FOYA_ADMIN_USER:-admin}
+      FOYA_ADMIN_PASSWORD: ${FOYA_ADMIN_PASSWORD:?set FOYA_ADMIN_PASSWORD in .env}
+      SERVER_SERVLET_SESSION_COOKIE_SECURE: ${FOYA_SECURE_COOKIE:-false}
+      SERVER_FORWARD_HEADERS_STRATEGY: ${FOYA_FORWARD_HEADERS:-none}
+      FOYA_REMOTE_MIRROR: ${FOYA_REMOTE_MIRROR:-false}
+      FOYA_SCHEDULING_ENABLED: ${FOYA_SCHEDULING_ENABLED:-true}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      P0_UUID_API_KEY: ${P0_UUID_API_KEY:-}
+      P0_API_KEY: ${P0_API_KEY:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TZ: Asia/Shanghai
+    volumes:
+      - aiapi-data:/app/data:ro
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+networks:
+  database:
+    internal: true
 
 volumes:
   aiapi-data:
+  pg-data:

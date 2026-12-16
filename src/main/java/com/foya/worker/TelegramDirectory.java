@@ -1,6 +1,8 @@
 package com.foya.worker;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.foya.worker.persistence.FileStateStore;
+import com.foya.worker.persistence.StateStore;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -8,7 +10,6 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Duration;
@@ -26,7 +27,7 @@ public final class TelegramDirectory {
         public Map<String, Map<String, Chat>> chats = new LinkedHashMap<>();
         public Map<String, Set<String>> stopped = new LinkedHashMap<>();
     }
-    private final Path file;
+    private final StateStore documents;
     private final URI base;
     private final Duration timeout;
     private final HttpClient http;
@@ -37,25 +38,54 @@ public final class TelegramDirectory {
     public TelegramDirectory(Path dataDir) { this(dataDir, URI.create("https://api.telegram.org")); }
     public TelegramDirectory(Path dataDir, URI base) { this(dataDir, base, Duration.ofSeconds(4)); }
     TelegramDirectory(Path dataDir, URI base, Duration timeout) {
+        this(new FileStateStore(dataDir), base, timeout);
+    }
+    public TelegramDirectory(StateStore documents) throws IOException {
+        this(documents, URI.create("https://api.telegram.org"), Duration.ofSeconds(4));
+        if (unreadableCache) throw new IOException("Telegram 自动登记状态无法读取，已停止启动。");
+    }
+    private TelegramDirectory(StateStore documents, URI base, Duration timeout) {
         if (base == null || base.getHost() == null || base.getUserInfo() != null || base.getQuery() != null || base.getFragment() != null
                 || !("https".equals(base.getScheme()) || "http".equals(base.getScheme())
                 && Set.of("localhost", "127.0.0.1", "[::1]", "::1").contains(base.getHost())))
             throw new IllegalArgumentException("Telegram 自动登记接口地址无效");
         if (timeout == null || timeout.isZero() || timeout.isNegative()) throw new IllegalArgumentException("自动登记请求超时必须为正数");
-        this.file = dataDir.resolve("telegram-directory.json");
+        this.documents = documents;
         this.base = base;
         this.timeout = timeout;
         http = HttpClient.newBuilder().connectTimeout(timeout).followRedirects(HttpClient.Redirect.NEVER).build();
-        if (Files.exists(file)) {
-            try {
-                DirectoryState restored = Json.MAPPER.readValue(Files.readAllBytes(file), DirectoryState.class);
-                if (restored.schemaVersion != 1 || restored.offsets == null || restored.chats == null || restored.stopped == null
-                        || restored.offsets.values().stream().anyMatch(offset -> offset == null || offset < 0)
-                        || restored.chats.values().stream().anyMatch(Objects::isNull)
-                        || restored.stopped.values().stream().anyMatch(Objects::isNull)) throw new IOException();
-                state = restored;
-            } catch (Exception ignored) { unreadableCache = true; }
+        try {
+            byte[] bytes = documents.read(StateStore.DIRECTORY);
+            if (bytes != null) state = restore(Json.MAPPER.readTree(bytes));
+        } catch (IOException ignored) { unreadableCache = true; }
+    }
+
+    public static void validateStored(JsonNode document) throws IOException {
+        restore(document);
+    }
+
+    private static DirectoryState restore(JsonNode document) throws IOException {
+        if (!document.path("schemaVersion").isInt() || document.path("schemaVersion").intValue() != 1
+                || !document.path("offsets").isObject() || !document.path("chats").isObject()
+                || !document.path("stopped").isObject()) throw new IOException("Telegram 自动登记文档格式异常");
+        for (JsonNode offset : document.path("offsets")) {
+            if (!offset.isIntegralNumber() || !offset.canConvertToLong() || offset.longValue() < 0)
+                throw new IOException("Telegram 更新位置无效");
         }
+        for (JsonNode chats : document.path("chats")) {
+            if (!chats.isObject()) throw new IOException("Telegram 聊天记录格式异常");
+            for (var entry : chats.properties()) {
+                JsonNode chat = entry.getValue();
+                if (!entry.getKey().equals(chatId(chat.path("chatId"))) || !chat.path("title").isTextual()
+                        || !Set.of("private", "group", "supergroup", "channel").contains(chat.path("type").asText()))
+                    throw new IOException("Telegram 聊天记录无效");
+            }
+        }
+        for (JsonNode stopped : document.path("stopped")) {
+            if (!stopped.isArray()) throw new IOException("Telegram 退订记录格式异常");
+            for (JsonNode id : stopped) chatId(id);
+        }
+        return Json.MAPPER.treeToValue(document, DirectoryState.class);
     }
 
     public void poll(List<TelegramBotConfig> bots, Consumer<String> safeLog) {
@@ -111,7 +141,7 @@ public final class TelegramDirectory {
                     next.stopped.computeIfAbsent(scope(bot), ignored -> new LinkedHashSet<>()), token);
             next.offsets.put(tokenHash, update.path("update_id").longValue() + 1);
         }
-        FilesSupport.writeJson(file, next);
+        documents.write(StateStore.DIRECTORY, next);
         state = next;
     }
 

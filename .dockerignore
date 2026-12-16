@@ -12,3 +12,11 @@ out
 README.md
 docs
 src/test
+
+deliverables
+original/
+**/.env
+**/.env.*
+*.log
+*.dump
+*.tar.gz

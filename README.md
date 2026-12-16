@@ -1,17 +1,23 @@
 # AIAPI 日统计管理台
 
-Java 21 网页后台通过 **P0 只读 GET 接口**获取任务数据。Bernini 监控还会只读抽查调度执行耗时。可在网页配置 Telegram 机器人并定时发送日报和小时错误汇总。每日汇总存到远程文件服务，配置和发送记录保留在部署数据卷。
+Java 21、Spring Boot 3.5、PostgreSQL 16 的模块化单体。P0 采集、工作流对照、报表计费、Bernini 监控、Telegram 通知和 AI 总结共用一个可执行 JAR。前端继续使用原有 HTML、CSS 和 JavaScript。
 
 ## Docker Compose 部署
 
+首次空库部署可在项目根目录执行以下命令。**旧版升级请先阅读[历史迁移与恢复手册](docs/production.md)**，保留原部署项目名、旧卷、原有环境变量，并在首次启动前导入旧状态。
+
 ```sh
-test -f .env || cp .env.example .env
-docker compose up -d --build
+sh deploy/init-env.sh
+docker compose up -d --build --wait
 ```
 
-打开 `http://服务器IP:8080` 即可使用，无需登录或密码。端口可通过 `FOYA_PORT` 修改；绑定地址由 `FOYA_HTTP_BIND` 控制，默认 `0.0.0.0`。
+默认发布在 `127.0.0.1:8080`。管理员用户名默认为 `admin`，随机密码保存在本机私有 `.env` 的 `FOYA_ADMIN_PASSWORD` 中。初始化脚本不会覆盖已有非空值。对外部署通过 HTTPS 反向代理，配置安全 Cookie 并确保只有代理可以访问内部监听端口。
 
-在网页中完成：
+- 网页由 Spring Security 表单登录保护。配置、日志、机器人目标、AI 任务、写入和运维接口需管理员会话或 HTTP Basic。原有 JSON 写入继续要求 `X-Requested-With: foya-admin`，浏览器请求会校验来源。
+- 业务查询免登录，包括 `GET /api/report`、`/api/mappings`、`/api/task-workflows`、`/api/task-workflows/details`、`/api/tasks`、`/api/tasks/statistics`、`/api/tasks/diagnostics`、`/api/bernini/hourly`、`/api/bernini/execution` 和 `POST /api/tasks/lookup`。单条查询使用 `application/json`。公网调用者可读取这些接口返回的任务详情、统计、价格和映射。
+- `GET /health` 用于探活。登录后可访问 `/v3/api-docs`、`/actuator/health/readiness` 和 `/actuator/prometheus`。
+
+在网页中完成以下设置。
 
 1. **机器人配置 → P0 数据源**：接口默认是 `https://p0-function.inaiai.com/api/tasks/list`。API Key 可留空测试匿名访问；需要鉴权时在此填写。时间参数默认使用带 `T` 和 6 位微秒的 ISO 格式，例如 `2026-10-29T00:00:00.000000`。Unix 秒/毫秒选项仅供明确支持它们的兼容接口使用。统计时区默认 `Asia/Shanghai`。“高级”里的远程缓存上传地址默认是 `http://allenflux.tech:8090/upload`，可修改。
 2. **Telegram 机器人**：可添加多个机器人，各自填写名称和 Bot Token、设置启停。默认“自动登记群组和私聊”，无需手填 Chat ID：将机器人加入群组会登记该群，私聊用户先发 `/start`（或任意首次消息）即可登记，`/stop` 取消接收，退群也会取消。可从 Telegram 的 @BotFather 创建机器人。每个机器人的“高级”选项可设置手动 Chat ID、话题 ID 和独立发送时间（留空沿用全局时间）。测试连接调用只读 `getMe`，不会发送消息。
@@ -33,7 +39,7 @@ docker compose up -d --build
 
 工作流价格目录使用 `workflowPriceDate` 与 `workflowPriceRules`。每个 SPU 对应 `{ "name": "服务名称", "unit": "per_output_second", "prices": { "480p": "0.10" } }`。可用单位为 `per_task`、`per_image`、`per_output_second`、`per_input_audio_second`。单档使用 `single`，关闭档位省略。档位未知但数量可用时，以开放档位的最低和最高价格给出区间。缺少用量或价目的任务保留单数，报表注明金额覆盖范围。新版用量缓存会逐日积累，历史日期可在「日统计」中点击「重新拉取所选日」补齐计费用量和工作流名称。
 
-配置、机器人接收会话和发送状态使用 Compose 的 `aiapi-data` 命名卷，重建容器或 `docker compose down` 后仍保留。`docker compose down -v` 会删除这个卷及其中数据。每日统计缓存由远程文件服务保存，不写入这个卷。
+配置、机器人接收会话、发送记录和每日统计由 PostgreSQL 的 `pg-data` 卷保存。`aiapi-data` 只读挂载，供迁移旧数据使用。普通重建和 `docker compose down` 会保留卷。`down -v` 会删除卷。跨机器部署需要还原数据库备份并安全迁移环境变量。
 
 ## 工作流对照表
 
@@ -81,26 +87,11 @@ docker compose up -d --build
 
 本地接口为 `GET /api/tasks`、`GET /api/tasks/statistics`、`GET /api/tasks/diagnostics`，使用 `start_time`、`end_time`，列表另带 `status`、`page`、`page_size`，精确筛选参数三个接口通用。诊断接口加 `status=-1` 时只读取失败记录。单条查询使用 `POST /api/tasks/lookup`，JSON 传 `uuid` 或 `task_id`。AI 通过 `POST /api/ai/start`、`GET /api/ai/status?id=…`、`POST /api/ai/cancel` 启动、查询与取消。
 
-## 远程每日缓存
+## 每日统计存储
 
-每天全部小时拉取成功后，服务在内存中生成汇总 JSON，用 `multipart/form-data` 的 `file` 字段上传，等同于：
+只有完整日汇总才写入 PostgreSQL。按数据源指纹和日期保留历史版本，报表与工作流对照表直接从库中读取。重新拉取成功后采用新版本，失败时旧版继续可读。修改名称、价格时使用原汇总重算。密钥、端点、时区和时间格式影响数据源指纹。
 
-```sh
-curl -F 'file=@./daily-summary.json' http://allenflux.tech:8090/upload
-```
-
-运行时不生成本地 JSON、临时文件或持久化索引。通过同一文件服务的 `GET /api/files` 查找日期和数据源对应的文件，再读取返回的下载地址；重启或重建容器后仍可复用。目录和近期汇总仅在内存短期复用，网页状态轮询只读取目录元数据。文件进入冷存储时，会先请求恢复，再读取内容。
-
-上传内容包含日期、数据源指纹、渠道与任务类型统计及工作流计费用量汇总。价格目录保存在配置数据卷。文件名含日期和版本，刷新失败时保留旧版本。远程请求超时或临时失败最多尝试 3 次，上传结果不明时先查询目录确认，减少重复上传；最终失败会显示在网页错误详情中。读取失败会明确报错，不把故障当成空数据，也不回退到本地文件。旧版本暂保留在文件服务中，不自动删除。
-
-旧部署的本地 `cache/` 不再读取或新增文件；远程缺失的日期会重新通过 p0 拉取。修改名称或单价映射直接用远程汇总重算，无需重新查询 p0。
-
-```sh
-docker compose ps
-docker compose logs --tail=100 -f
-# 更新部署
-docker compose up -d --build
-```
+`FOYA_REMOTE_MIRROR=true` 可在数据库提交后将统计副本上传到网页配置的旧远程缓存地址。副本上传失败会记录警告，已入库的统计仍可用。历史导入支持本地 `cache/*.json`、远程缓存及冷存储恢复。日常查询不依赖旧文件服务。
 
 ## 统计口径
 
@@ -111,7 +102,7 @@ docker compose up -d --build
 - 单价用 `BigDecimal` 精确计算。为保留价格精度，推荐用十进制字符串。`0` 是有效的免费单价。
 - 预估区间或覆盖不全时，渠道按成功单数排名。完整的确定金额可用于金额排名。
 - 按任务创建时间校验半开区间 `[当天00:00, 次日00:00)`。p0 时间参数按 ISO 字符串筛选且包含两端，因此每小时请求形如 `00:00:00.000000` 至 `00:59:59.999999`，不能使用空格分隔的时间。记录优先按 `uuid` 去重，兼容接口没有 `uuid` 时才使用 `id/task_id/taskId`；业务 `task_id` 可重复，有不同 `uuid` 的记录分别计数。任务缺少可解析创建时间时拒绝生成缓存，避免错算跨日记录。
-- 每日 JSON 仅含汇总和元数据。全部小时成功、分页完整才上传远程文件服务；某小时失败不会覆盖已有完整缓存。数据源地址、密钥、时区或时间参数格式变化会使旧缓存失效；仅改名称或单价映射不会失效。
+- 每日 JSON 仅含汇总和元数据。全部小时成功、分页完整才写入 PostgreSQL；某小时失败不会覆盖已有完整缓存。数据源地址、密钥、时区或时间参数格式变化会使旧缓存失效；仅改名称或单价映射不会失效。
 - 适配的任务数组包括 `data.list/tasks/items/records/rows`、`data` 数组及顶层数组。统计需要可解析的创建时间（兼容已实现的别名）。工作流类型依次读取 `task_type`、`taskType`、`task` 内的类型字段或 `task` 标量、顶层 `type`，跳过空白和无效值。没有有效类型的成功任务仍计入单数，工作流显示为“未提供类型”，相关金额显示“未统计”。`hash_key` 和 `fee` 也是可选信息。分页支持 `total`、`has_more` 等；若没有分页元数据，继续取页直到空页，避免服务端暗中缩小页长导致漏数。业务错误、创建时间异常、重复页和矛盾分页信息会停止统计。
 - 每日行按日期倒序。金额关闭或最新日价格未覆盖全部类型时，渠道 TOP10 按单数排名并显示单数占比；金额开启且覆盖完整时按金额排名并显示金额占比。工作流 TOP10 始终按单数排名，显示其余渠道/工作流合计。
 - 后续正常定时运行只需拉取昨天一天，之前 9 天直接复用缓存。缺历史缓存时自动补齐，报表不完整不发送。
@@ -146,7 +137,7 @@ AIAPI 日统计｜10/20–10/29（10天）
 
 ## 密钥及现有脚本复用
 
-网页保存的密钥在数据卷内的 `config.json`，目录权限 `0700`、文件权限 `0600`。GET 配置接口和非敏感配置导出不返回密钥；密钥输入框留空表示保留已有值。日志不会输出密钥、原始响应或任务内容。后台无需登录，服务 API Key 和 Bot Token 仍用于连接各自的上游接口。
+网页保存的密钥位于 PostgreSQL 的配置文档中，数据库卷和备份都需要严格控制访问。GET 配置和非敏感配置导出不返回密钥。密钥输入框留空表示保留已有值。管理员密码仅通过部署环境设置。
 
 需要复用外部配置时，在 Compose 中增加只读挂载，然后在网页填写容器内文件路径：
 
@@ -154,13 +145,13 @@ AIAPI 日统计｜10/20–10/29（10天）
 services:
   aiapi-stat:
     volumes:
-      - aiapi-data:/app/data
+      - aiapi-data:/app/data:ro
       - /your/existing/p0-config.json:/run/secrets/p0-config.json:ro
 ```
 
 支持纯密钥文本、JSON 顶层字段 `apikey` / `api_key` / `p0ApiKey` / `P0_API_KEY` / `APIKEY`，或包含这些变量的 `.env`。不执行盯盘脚本、不读取其它渠道 apikey；复用文件时不会把密钥复制到配置文件中。容器的非 root 用户须能读取挂载文件。
 
-也可通过进程环境 `P0_API_KEY`、`P0_API_KEY_FILE`、`TELEGRAM_BOT_TOKEN`、`LLM_API_KEY` 提供密钥；环境值优先于网页配置。Compose 已支持从 `.env` 注入 `LLM_API_KEY`；其它环境项按需加入 `environment`。网页中的“清除已保存密钥”不会清除环境变量，请同时在部署配置中删除对应环境值。
+也可通过进程环境 `P0_API_KEY`、`P0_API_KEY_FILE`、`TELEGRAM_BOT_TOKEN`、`LLM_API_KEY` 提供密钥；环境值优先于网页配置。Compose 可注入上述变量中的密钥文本。使用 `P0_API_KEY_FILE` 时请同时添加环境项和只读文件挂载。网页中的“清除已保存密钥”不会清除环境变量，请同时在部署配置中删除对应环境值。
 
 在部署目录的 `.env` 中设置 `P0_UUID_API_KEY` 并重新启动 Compose 服务，即可为官方 UUID 接口配置专用密钥。它只用于发往 `https://p0-api.inaiai.com` 的 UUID 查询。
 
@@ -172,23 +163,26 @@ services:
 
 日报定时发送前先持久化发送记录，同一统计日、机器人和接收目标不会因重启再次自动投递。每个接收目标独立记录状态与重试时刻，不会影响其它机器人按时发送。p0 拉取失败会在 5 分钟后重试，当前进程当天最多 3 次；已成功拉取的日缓存继续复用。发送失败、超时、部分分段成功或重启时处于发送中状态，统一标记为待人工核对，不自动重发，避免重复消息。核对 Telegram 后可手动点击发送。
 
-小时错误汇总在「记录」中显示发送结果。最近一个窗口的发送记录会保留在数据卷，重启后仍按机器人和接收目标去重。P0 拉取失败时每隔 5 分钟重试，同一窗口内当前进程最多尝试 3 次。3 次均未能完整读取时，机器人发送统计未完成通知，并附上最近一次脱敏后的错误。
+小时错误汇总在「记录」中显示发送结果。最近一个窗口的发送记录保留在 PostgreSQL，重启后仍按机器人和接收目标去重。P0 拉取失败时每隔 5 分钟重试，同一窗口内当前进程最多尝试 3 次。3 次均未能完整读取时，机器人发送统计未完成通知，并附上最近一次脱敏后的错误。
 
 Telegram 明确返回限流且要求等待时间不超过 30 秒时，客户端按返回时间重试。部分分段已送达或投递状态待确认时，系统记录结果以防整份消息重复发送。
 
-手动发送是显式重发操作；重复点击会生成重复消息，请留意。服务应单实例运行，不要让多个实例共享同一数据卷。
+手动发送是显式重发操作；重复点击会生成重复消息，请留意。同一数据库仅允许一个活动实例。切勿让两个不同数据库的实例同时连接同一批机器人。
 
 ## 本地开发与验证
 
 ```sh
-mvn test
-mvn package
-java -jar target/foya-worker-1.0.0.jar
+mvn clean verify
+# 已有独立开发用 PostgreSQL 数据库，先配置 FOYA_DB_URL、FOYA_DB_USER、
+# FOYA_DB_PASSWORD、FOYA_ADMIN_PASSWORD。演练时关闭调度。
+FOYA_SCHEDULING_ENABLED=false java -jar target/foya-worker-1.0.0.jar
 ```
 
-本地默认监听 `127.0.0.1:8080`，Docker 监听 `0.0.0.0:8080`，均无需登录或密码。其它环境项：`PORT`、`FOYA_BIND`、`FOYA_DATA_DIR`（本地默认 `./data`）。
+本地默认监听 `127.0.0.1:8080`。可配置 `PORT`、`FOYA_BIND`、`FOYA_DATA_DIR`。旧版数据目录默认是 `./data`，检测到旧文件且未迁移时会拒绝启动。直接运行 JAR 时需要在进程环境中提供变量。
 
-自动测试使用本机模拟 p0、文件存储、LLM 和 Telegram HTTP 服务，验证 50 次重试、分页、时间边界、金额精度、远程上传/下载/冷恢复/失败重试、重启后复用且无本地统计缓存、缓存失效/保留、报表排序及其它项、免登录访问、请求保护、配置脱敏、LLM 超时和失败回退与 Telegram 分段/限流/发送失败，不发送真实消息。原有流水线测试显式注入本地测试夹具，不访问真实文件服务。
+测试套件用临时 PostgreSQL 16 实例执行实际 Flyway 脚本，使用本地模拟的 P0、文件服务、LLM 和 Telegram。请以非 root 账户运行，测试不会读取部署数据库连接。覆盖历史数据导入、重复导入、数据库并发冲突、启动互斥、登录/退出、权限、API 兼容性以及原有业务行为。
+
+## 旧版接口联调记录
 
 **真实接口联调状态**：已对照 `sc-pet` 的任务统计实现，用 ISO 微秒时间完成匿名只读核验：2026-10-29 全部状态共 70,907 条，其中 `status=2` 共 70,737 条，23 点小时为 4,429 条。旧空格参数的跨日末小时误取全天后被本地小时过滤，正好只剩这 4,429 条，已修正并加入全天回归测试。修复后的实际 Java 链路以 24 小时、6 并发和 1,000 条分页完整拉取该日，82 次请求共统计 70,737 条成功记录；这次核验仅在内存汇总，未发送消息。`canary: true` 与本次不带 canary 的成功总数一致；今后若接口要求鉴权仍需填写 Key。现有的 322 个渠道映射文件未在这台机器上找到，需要在网页导入。
 

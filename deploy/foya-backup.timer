@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily PostgreSQL backup for Foya Worker
+
+[Timer]
+OnCalendar=*-*-* 03:37:00 Asia/Shanghai
+Persistent=true
+Unit=foya-backup.service
+
+[Install]
+WantedBy=timers.target

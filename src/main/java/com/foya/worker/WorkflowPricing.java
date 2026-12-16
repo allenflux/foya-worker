@@ -23,7 +23,7 @@ public final class WorkflowPricing {
         }
 
         /** Legacy amount fields require both complete coverage and a single amount. */
-        BigDecimal exactFee() {
+        public BigDecimal exactFee() {
             return pricedCount == totalCount && low != null && low.compareTo(high) == 0 ? low : null;
         }
 

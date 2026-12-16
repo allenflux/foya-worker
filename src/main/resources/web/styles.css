@@ -101,6 +101,26 @@ a { text-underline-offset: 3px; }
 .app-language button:hover, #task-lookup-copy:hover { background: var(--app-soft); color: var(--app-ink); }
 .app-language button[aria-pressed="true"] { background: var(--app-blue-soft); color: var(--app-blue-ink); font-weight: 600; }
 .app-language button:active { background: #dceaff; color: var(--app-blue-ink); transform: scale(.96); transition-duration: .08s; }
+#logout:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px;
+  min-width: 34px;
+  min-height: 34px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--app-muted);
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+}
+#logout:not(:disabled):hover { background: var(--app-soft); color: var(--app-ink); }
+#logout:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 2px; }
+#logout:disabled { opacity: .55; }
+#logout svg { width: 16px; height: 16px; }
 .workspace-main.container-fluid { flex: 1; min-width: 0; max-width: var(--app-width); margin-inline: auto; padding: 42px 32px 32px !important; }
 .view { display: none; }
 .view.active { display: block; }
@@ -389,6 +409,7 @@ textarea.form-control { padding: 13px 14px; line-height: 1.8; font-size: 13px; }
   body { font-size: 14px; }
   .header-inner { padding: 15px 16px 0; }
   .header-actions { gap: 10px; }
+  #logout span { display: none; }
   .brand-name { font-size: 19px; }
   .app-shell:not([data-view="home"]) .header-inner { grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; }
   .workspace-back, .workspace-current { font-size: 13px; }

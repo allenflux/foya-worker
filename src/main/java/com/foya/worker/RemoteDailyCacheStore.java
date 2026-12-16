@@ -3,7 +3,6 @@ package com.foya.worker;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.*;
 import java.nio.charset.StandardCharsets;
@@ -26,7 +25,9 @@ public final class RemoteDailyCacheStore implements DailyCacheStore {
     });
     private final Map<String, Object> locks = new ConcurrentHashMap<>();
     @FunctionalInterface interface Sleeper { void sleep(long millis) throws InterruptedException; }
-    private record RemoteFile(String filename, LocalDate date, long version, URI download, String fileId, String storageState) {}
+    private record RemoteFile(String filename, String fingerprint, LocalDate date, long version, URI download, String fileId, String storageState) {}
+    @FunctionalInterface interface Download { DailyStats read() throws IOException; }
+    record Revision(String filename, String fingerprint, LocalDate date, long version, Download download) {}
     private record Inventory(long expires, List<RemoteFile> files) {}
     private record CachedDay(String filename, byte[] bytes) {}
     private record Response(int status, byte[] body) {}
@@ -52,16 +53,31 @@ public final class RemoteDailyCacheStore implements DailyCacheStore {
         List<RemoteFile> candidates = inventory(origin, fingerprint, false).stream().filter(file -> file.date.equals(day)).toList();
         for (RemoteFile file : candidates) {
             CachedDay cached = days.get(key);
-            if (cached != null && cached.filename.equals(file.filename)) return decode(cached.bytes, day, fingerprint);
+            if (cached != null && cached.filename.equals(file.filename)) return DailyStats.decode(cached.bytes, day, fingerprint);
             restoreIfNeeded(origin, file);
             try {
                 byte[] bytes = bytesWithRetries("GET", file.download, null, null, Long.MAX_VALUE);
-                DailyStats result = decode(bytes, day, fingerprint);
+                DailyStats result = DailyStats.decode(bytes, day, fingerprint);
                 days.put(key, new CachedDay(file.filename, bytes));
                 return result;
             } catch (Failure e) { if (e.status != 404) throw e; }
         }
         return null;
+    }
+
+    /** One uncached directory snapshot. Defer restore/download until the importer checks its checkpoint. */
+    List<Revision> revisions(AppConfig config, Set<String> fingerprints) throws IOException {
+        URI origin = origin(config);
+        for (String fingerprint : fingerprints) requireFingerprint(fingerprint);
+        return files(origin, fingerprints).stream().map(file ->
+                new Revision(file.filename, file.fingerprint, file.date, file.version,
+                        () -> download(origin, file))).toList();
+    }
+
+    private DailyStats download(URI origin, RemoteFile file) throws IOException {
+        restoreIfNeeded(origin, file);
+        byte[] bytes = bytesWithRetries("GET", file.download, null, null, Long.MAX_VALUE);
+        return DailyStats.decode(bytes, file.date, file.fingerprint);
     }
 
     @Override public void write(AppConfig config, DailyStats day) throws IOException {
@@ -72,7 +88,7 @@ public final class RemoteDailyCacheStore implements DailyCacheStore {
         byte[] json;
         try { json = Json.MAPPER.writeValueAsBytes(day); }
         catch (Exception e) { throw new IOException("远程每日缓存汇总序列化失败"); }
-        decode(json, date, day.sourceFingerprint);
+        DailyStats.decode(json, date, day.sourceFingerprint);
         List<RemoteFile> existing = inventory(origin, day.sourceFingerprint, false);
         long newest = existing.stream().filter(file -> file.date.equals(date)).mapToLong(RemoteFile::version).max().orElse(0);
         long version = Math.max(System.currentTimeMillis(), newest == Long.MAX_VALUE ? newest : newest + 1);
@@ -130,19 +146,25 @@ public final class RemoteDailyCacheStore implements DailyCacheStore {
         synchronized (locks.computeIfAbsent(key, ignored -> new Object())) {
             Inventory cached = inventories.get(key);
             if (!force && cached != null && cached.expires > System.nanoTime()) return cached.files;
-            JsonNode json = okJson(bytesWithRetries("GET", origin.resolve("/api/files"), null, null, Long.MAX_VALUE));
-            if (!json.path("files").isArray()) throw new Failure("远程每日缓存文件目录格式无效", 0, false);
-            List<RemoteFile> files = new ArrayList<>();
-            for (JsonNode node : json.path("files")) {
-                RemoteFile file = metadata(node, origin, fingerprint);
-                if (file != null) files.add(file);
-            }
-            files.sort(Comparator.comparing(RemoteFile::date).reversed().thenComparing(Comparator.comparingLong(RemoteFile::version).reversed())
-                    .thenComparing(RemoteFile::filename, Comparator.reverseOrder()));
-            List<RemoteFile> frozen = List.copyOf(files);
+            List<RemoteFile> frozen = files(origin, Set.of(fingerprint));
             inventories.put(key, new Inventory(System.nanoTime() + TTL_NANOS, frozen));
             return frozen;
         }
+    }
+
+    private List<RemoteFile> files(URI origin, Set<String> fingerprints) throws IOException {
+        JsonNode json = okJson(bytesWithRetries("GET", origin.resolve("/api/files"), null, null, Long.MAX_VALUE));
+        if (!json.path("files").isArray()) throw new Failure("远程每日缓存文件目录格式无效", 0, false);
+        List<RemoteFile> files = new ArrayList<>();
+        for (JsonNode node : json.path("files")) {
+            for (String fingerprint : fingerprints) {
+                RemoteFile file = metadata(node, origin, fingerprint);
+                if (file != null) { files.add(file); break; }
+            }
+        }
+        files.sort(Comparator.comparing(RemoteFile::date).reversed().thenComparing(Comparator.comparingLong(RemoteFile::version).reversed())
+                .thenComparing(RemoteFile::filename, Comparator.reverseOrder()));
+        return List.copyOf(files);
     }
 
     private RemoteFile findUploaded(URI origin, String fingerprint, String filename) {
@@ -182,7 +204,7 @@ public final class RemoteDailyCacheStore implements DailyCacheStore {
             String id = node.path("file_id").asText("");
             if (!id.isBlank() && !id.matches("[A-Za-z0-9_-]{1,200}")) throw new IllegalArgumentException();
             String storage = node.path("storage_state").asText("");
-            return new RemoteFile(filename, date, version, download, id, storage);
+            return new RemoteFile(filename, fingerprint, date, version, download, id, storage);
         } catch (Failure e) { throw e; }
         catch (Exception e) { throw new Failure("远程每日缓存文件元数据格式无效", 0, false); }
     }
@@ -257,24 +279,6 @@ public final class RemoteDailyCacheStore implements DailyCacheStore {
                 throw new IllegalArgumentException();
             return node;
         } catch (Exception e) { throw new Failure("远程每日缓存服务返回无效的成功状态或 JSON", 0, false); }
-    }
-
-    private static DailyStats decode(byte[] bytes, LocalDate date, String fingerprint) throws IOException {
-        try {
-            DailyStats day = Json.MAPPER.readValue(bytes, DailyStats.class);
-            if (day == null || (day.schemaVersion != DailyStats.LEGACY_SCHEMA && day.schemaVersion != DailyStats.BILLING_SCHEMA)
-                    || !date.toString().equals(day.date) || !fingerprint.equals(day.sourceFingerprint)
-                    || day.timezone == null || day.fetchedAt == null || day.totalFee == null || day.buckets == null) throw new IllegalArgumentException();
-            long count = 0, missing = 0;
-            BigDecimal fee = BigDecimal.ZERO;
-            Set<DailyStats.BucketKey> keys = new HashSet<>();
-            for (DailyStats.Bucket bucket : day.buckets) {
-                if (bucket == null || !bucket.validFor(day.schemaVersion) || !keys.add(bucket.key())) throw new IllegalArgumentException();
-                count = Math.addExact(count, bucket.count()); missing = Math.addExact(missing, bucket.missingFeeCount()); fee = fee.add(bucket.fee());
-            }
-            if (count != day.totalCount || missing != day.missingFeeCount || fee.compareTo(day.totalFee) != 0) throw new IllegalArgumentException();
-            return day;
-        } catch (Exception e) { throw new IOException("远程每日缓存内容格式、日期、数据源或汇总校验失败"); }
     }
 
     private static URI origin(AppConfig config) throws IOException {

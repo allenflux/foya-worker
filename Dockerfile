@@ -1,9 +1,9 @@
 FROM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /build
 COPY pom.xml .
-RUN mvn -B -q dependency:go-offline
+RUN mvn -B -ntp compile
 COPY src/main src/main
-RUN mvn -B -q -DskipTests package
+RUN mvn -B -q -Dmaven.test.skip=true package
 
 FROM eclipse-temurin:21-jre-jammy
 WORKDIR /app
@@ -13,5 +13,5 @@ COPY --from=build --chown=foya:foya /build/target/foya-worker-1.0.0.jar /app/foy
 USER foya
 ENV FOYA_BIND=0.0.0.0 PORT=8080 FOYA_DATA_DIR=/app/data
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=8s --start-period=15s --retries=3 CMD ["java", "-jar", "/app/foya-worker.jar", "--healthcheck"]
+HEALTHCHECK --interval=30s --timeout=8s --start-period=35s --retries=3 CMD ["java", "-jar", "/app/foya-worker.jar", "--healthcheck"]
 ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "/app/foya-worker.jar"]

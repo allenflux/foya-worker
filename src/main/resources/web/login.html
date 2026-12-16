@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f9fe">
+  <title>AIAPI · 登录 / Sign in</title>
+  <link rel="stylesheet" href="/login.css">
+</head>
+<body>
+  <main aria-labelledby="login-title">
+    <input class="language" type="radio" id="zh" name="language" lang="zh-CN" checked>
+    <input class="language" type="radio" id="en" name="language" lang="en">
+    <header>
+      <div class="brand"><span aria-hidden="true">AI</span>AIAPI</div>
+      <div class="switch">
+        <label for="zh">中文</label>
+        <label for="en" lang="en">English</label>
+      </div>
+    </header>
+    <form action="/login" method="post" aria-describedby="login-error">
+      <input type="hidden" name="_csrf" value="{{csrf}}">
+      <h1 id="login-title"><span lang="zh-CN">登录运营管理台</span><span lang="en">Sign in to the console</span></h1>
+      <p id="login-error" class="login-error" role="alert">{{error}}</p>
+      <label for="username"><span lang="zh-CN">用户名</span><span lang="en">Username</span></label>
+      <div class="field">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg>
+        <input type="text" id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      </div>
+      <label for="password"><span lang="zh-CN">密码</span><span lang="en">Password</span></label>
+      <div class="field">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V8a5 5 0 0 1 10 0v2m-5 4v3"/></svg>
+        <input type="password" id="password" name="password" autocomplete="current-password" required>
+      </div>
+      <button type="submit">
+        <span lang="zh-CN">登录</span><span lang="en">Sign in</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-5-5 5 5-5 5"/></svg>
+      </button>
+    </form>
+  </main>
+</body>
+</html>

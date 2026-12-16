@@ -7,10 +7,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -188,6 +190,58 @@ class WebServerTest {
                 .PUT(HttpRequest.BodyPublishers.ofString("{}")));
         assertEquals(400, response.statusCode());
         assertTrue(Json.MAPPER.readTree(response.body()).path("error").asText().contains("JSON"));
+    }
+
+    @Test
+    void enforcesJsonBodyLimitForChunkedUploadsAndHidesMalformedInput() throws Exception {
+        String oversized = "{}" + " ".repeat(2 * 1024 * 1024);
+        var upload = HttpRequest.BodyPublishers.ofInputStream(
+                () -> new java.io.ByteArrayInputStream(oversized.getBytes(StandardCharsets.UTF_8)));
+        var tooLarge = send(request("/api/config").header("X-Requested-With", "foya-admin")
+                .header("Content-Type", "application/json").PUT(upload));
+        assertEquals(400, tooLarge.statusCode());
+        assertTrue(tooLarge.body().contains("2 MB"));
+        var malformed = send(putConfig("{\"p0ApiKey\":私密信息}"));
+        assertEquals(400, malformed.statusCode());
+        assertFalse(malformed.body().contains("私密信息"));
+        assertEquals(200, send(putConfig("")).statusCode());
+    }
+
+    @Test
+    void healthAssetsAndWrongMethodsKeepLegacyHeadersAndStatusCodes() throws Exception {
+        var health = send(request("/health").GET());
+        assertEquals(200, health.statusCode());
+        assertEquals("ok", Json.MAPPER.readTree(health.body()).path("status").asText());
+        assertEquals("nosniff", health.headers().firstValue("X-Content-Type-Options").orElseThrow());
+        assertEquals("no-referrer", health.headers().firstValue("Referrer-Policy").orElseThrow());
+        assertTrue(health.headers().firstValue("Content-Security-Policy").orElseThrow().contains("frame-ancestors 'none'"));
+        var head = send(request("/app.js").method("HEAD", HttpRequest.BodyPublishers.noBody()));
+        assertEquals(200, head.statusCode());
+        assertTrue(head.body().isEmpty());
+        assertEquals(405, send(request("/app.js").POST(HttpRequest.BodyPublishers.noBody())).statusCode());
+        var unknown = send(request("/missing.html").header("Accept", "text/html").GET());
+        assertEquals(404, unknown.statusCode());
+        assertEquals("页面不存在。", Json.MAPPER.readTree(unknown.body()).path("error").asText());
+        var wrongMethod = send(request("/api/status").header("X-Requested-With", "foya-admin")
+                .POST(HttpRequest.BodyPublishers.noBody()));
+        assertEquals(404, wrongMethod.statusCode());
+        assertEquals(404, Json.MAPPER.readTree(wrongMethod.body()).path("errorDetails").path("status").asInt());
+    }
+
+    @Test
+    void loopbackBindingRejectsForeignHostHeaders() throws Exception {
+        try (var local = new WebServer(worker, "127.0.0.1", 0)) {
+            local.start();
+            // HttpClient sets Host itself, so send a literal request to the local fixture.
+            try (var socket = new Socket("127.0.0.1", local.port())) {
+                socket.setSoTimeout(5000);
+                socket.getOutputStream().write(("GET /health HTTP/1.1\r\nHost: foreign.example\r\n"
+                        + "Connection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                assertTrue(response.startsWith("HTTP/1.1 403"), response);
+                assertTrue(response.contains("无效的后台访问地址。"));
+            }
+        }
     }
 
     @Test
