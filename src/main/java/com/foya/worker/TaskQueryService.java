@@ -87,7 +87,7 @@ public final class TaskQueryService {
         TaskNotFoundException() { super("未找到匹配的 P0 任务。"); }
     }
     private static final int DIAGNOSTIC_RECORDS_PER_STATUS = 500;
-    private static final int MAX_QUERY_PAGES = 100;
+    static final int MAX_QUERY_PAGES = 100;
     private static final List<Integer> DIAGNOSTIC_STATUSES = List.of(-1, 0, 1, 3);
     private static final class DiagnosticSample {
         final List<JsonNode> rows = new ArrayList<>();
@@ -528,7 +528,7 @@ public final class TaskQueryService {
         throw new IOException("p0 未提供总数且完整统计超过安全上限，请缩短查询时间段。");
     }
 
-    private Page request(AppConfig config, String key, Window window, Integer status, int page, int size, long deadline) throws Exception {
+    Page request(AppConfig config, String key, Window window, Integer status, int page, int size, long deadline) throws Exception {
         String query = "start_time=" + encode(P0Client.format(window.start(), config.p0TimeFormat))
                 + "&end_time=" + encode(P0Client.format(window.end(), config.p0TimeFormat))
                 + "&page=" + page + "&page_size=" + size + (status == null ? "" : "&status=" + status);
@@ -565,7 +565,7 @@ public final class TaskQueryService {
         return decoded;
     }
 
-    private static String createdTime(JsonNode row) {
+    static String createdTime(JsonNode row) {
         return text(row, "created_at", "create_time", "created_time", "createdAt", "createTime", "createdTime", "created_on", "createdOn");
     }
 
@@ -712,7 +712,7 @@ public final class TaskQueryService {
         catch (ExecutionException e) { if (e.getCause() instanceof Exception cause) throw cause; throw new IOException("P0 统计失败。"); }
     }
     private static String encode(String value) { return URLEncoder.encode(value, StandardCharsets.UTF_8); }
-    private static String text(JsonNode row, String... names) {
+    static String text(JsonNode row, String... names) {
         for (String name : names) if (row.hasNonNull(name) && row.path(name).isValueNode() && !row.path(name).asText().isBlank()) return row.path(name).asText();
         return "";
     }

@@ -47,9 +47,9 @@ class ReportServiceTest {
             days.add(day);
         }
         ReportService.Report report = new ReportService().build(config, days);
-        assertTrue(report.text().startsWith("AIAPI 日统计｜10/20–10/29（10天）\n【每日】日期｜单数｜金额\n10/29｜78｜78,000.78"));
-        assertTrue(report.text().contains("【渠道TOP10】10/29 按金额降序：渠道｜单数｜金额｜占比\n1. 瑞升-原嘉华｜12｜12,000.12｜15.4%"));
-        assertTrue(report.text().contains("其他渠道（2）｜3｜3,000.03｜3.8%"));
+        assertTrue(report.text().startsWith("AIAPI 日统计｜10/20–10/29（10天）\n【每日】日期｜单数｜金额\n10/29｜78｜78,001\n"));
+        assertTrue(report.text().contains("【渠道TOP10】10/29 按金额降序：渠道｜单数｜金额｜占比\n1. 瑞升-原嘉华｜12｜12,000｜15.4%"));
+        assertTrue(report.text().contains("其他渠道（2）｜3｜3,000｜3.8%"));
         assertTrue(report.text().contains("【工作流 TOP10】10/29：工作流｜单数｜占比\n1. 图片换脸｜12｜15.4%"));
         assertTrue(report.text().contains("其余 2 项合计｜3｜3.8%"));
         assertTrue(report.text().endsWith("金额按 task_type 单价映射计算"));

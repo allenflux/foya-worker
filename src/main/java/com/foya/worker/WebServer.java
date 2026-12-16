@@ -16,6 +16,7 @@ public final class WebServer implements AutoCloseable {
     private static final int MAX_BODY = 2 * 1024 * 1024;
     private final WorkerService worker;
     private final TaskQueryService taskQueries = new TaskQueryService();
+    private final BerniniMonitor bernini = new BerniniMonitor(taskQueries, java.time.Clock.systemUTC());
     private final HttpServer server;
     private final ExecutorService httpThreads = Executors.newVirtualThreadPerTaskExecutor();
     private final boolean loopbackOnly;
@@ -81,6 +82,15 @@ public final class WebServer implements AutoCloseable {
                 case "GET /api/hourly-pending/targets" -> json(exchange, 200, worker.hourlyErrorTargets());
                 case "POST /api/hourly-pending/preview" -> json(exchange, 200, worker.previewHourlyPending(body(exchange)));
                 case "POST /api/hourly-pending/send" -> json(exchange, 200, worker.sendHourlyPendingTest(body(exchange)));
+                case "GET /api/bernini/hourly" -> {
+                    var result = bernini.get(worker.configs.snapshot(), "1".equals(query(exchange, "refresh")),
+                            "1".equals(query(exchange, "poll")));
+                    json(exchange, result instanceof BerniniMonitor.Progress ? 202 : 200, result);
+                }
+                case "GET /api/bernini/execution" -> {
+                    var result = bernini.execution(worker.configs.snapshot(), query(exchange, "endTime"));
+                    json(exchange, result instanceof BerniniExecutionSample.Progress ? 202 : 200, result);
+                }
                 case "GET /api/tasks" -> json(exchange, 200, taskQueries.list(worker.configs.snapshot(), taskParams(exchange)));
                 case "POST /api/tasks/lookup" -> json(exchange, 200, taskQueries.lookup(worker.configs.snapshot(), body(exchange)));
                 case "GET /api/tasks/statistics" -> json(exchange, 200, taskQueries.statistics(worker.configs.snapshot(), taskParams(exchange)));
@@ -155,7 +165,7 @@ public final class WebServer implements AutoCloseable {
         if (!method.equals("GET") && !method.equals("HEAD")) { json(exchange, 405, Map.of("error", "请求方式不允许。")); return; }
         String resource = switch (path) {
             case "/", "/index.html" -> "index.html";
-            case "/language.js", "/app.js", "/tasks.js", "/styles.css" -> path.substring(1);
+            case "/language.js", "/app.js", "/tasks.js", "/styles.css", "/bernini.js", "/bernini.css" -> path.substring(1);
             default -> null;
         };
         if (resource == null) { json(exchange, 404, Map.of("error", "页面不存在。")); return; }
@@ -172,5 +182,5 @@ public final class WebServer implements AutoCloseable {
             if (!method.equals("HEAD")) exchange.getResponseBody().write(content);
         }
     }
-    @Override public void close() { server.stop(1); httpThreads.shutdownNow(); }
+    @Override public void close() { server.stop(1); bernini.close(); httpThreads.shutdownNow(); }
 }

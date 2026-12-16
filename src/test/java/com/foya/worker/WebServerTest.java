@@ -165,8 +165,16 @@ class WebServerTest {
         int home = response.body().indexOf("id=\"view-home\"");
         assertTrue(home >= 0);
         String homeSection = response.body().substring(home, response.body().indexOf("</section>", home));
-        for (String route : List.of("overview", "tasks", "task-lookup", "hourly-errors", "settings", "mappings", "logs"))
+        for (String route : List.of("overview", "bernini", "tasks", "task-lookup", "hourly-errors", "settings", "mappings", "logs"))
             assertTrue(homeSection.contains("href=\"#" + route + "\""), route);
+        assertTrue(response.body().contains("id=\"view-bernini\""));
+        for (String path : List.of("/bernini.css", "/bernini.js")) {
+            assertTrue(response.body().contains(path));
+            var asset = send(request(path).GET());
+            assertEquals(200, asset.statusCode());
+            assertTrue(asset.headers().firstValue("Content-Type").orElse("").startsWith(
+                    path.endsWith(".js") ? "text/javascript" : "text/css"));
+        }
         assertTrue(response.body().contains("id=\"view-hourly-errors\""));
         assertFalse(homeSection.contains("<img"));
     }

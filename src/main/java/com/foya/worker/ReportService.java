@@ -232,18 +232,20 @@ public final class ReportService {
     private static String formatEstimate(WorkflowPricing.Estimate estimate) {
         String amount;
         if (estimate.low() == null) amount = "未估算";
-        else if (estimate.low().compareTo(estimate.high()) == 0) amount = number(estimate.low());
-        else amount = number(estimate.low()) + "–" + number(estimate.high());
+        else {
+            String low = formatAmount(estimate.low()), high = formatAmount(estimate.high());
+            amount = low.equals(high) ? low : low + "–" + high;
+        }
         return estimate.pricedCount() == estimate.totalCount() ? amount
                 : amount + "（覆盖 " + number(estimate.pricedCount()) + "/" + number(estimate.totalCount()) + " 单）";
     }
     private static String amount(BigDecimal fee, long missingFeeCount, boolean enabled, WorkflowPricing.Estimate estimate) {
         if (estimate != null) return formatEstimate(estimate);
-        return !enabled || missingFeeCount > 0 ? "未统计" : number(fee);
+        return !enabled || missingFeeCount > 0 ? "未统计" : formatAmount(fee);
     }
-    // Keep decimal fee precision. No currency or fee multiplier is invented.
-    private static String number(BigDecimal n) {
-        DecimalFormat format = new DecimalFormat("#,##0.############################", DecimalFormatSymbols.getInstance(Locale.US));
-        return format.format(n.stripTrailingZeros());
+    private static String formatAmount(BigDecimal fee) {
+        DecimalFormat format = new DecimalFormat("#,##0", DecimalFormatSymbols.getInstance(Locale.US));
+        format.setRoundingMode(RoundingMode.HALF_UP);
+        return format.format(fee);
     }
 }

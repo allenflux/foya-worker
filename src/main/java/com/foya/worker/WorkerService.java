@@ -662,7 +662,10 @@ public final class WorkerService implements AutoCloseable {
     private Map<String,Object> summaryResponse(AppConfig config, ReportService.Report report) {
         LlmClient.Summary summary;
         try {
-            String cacheKey = digest(report.text() + "\n" + config.llmEnabled + "\n" + config.llmBaseUrl + "\n" + config.llmModel
+            // Rounded report text can be identical for different amounts used by the summary.
+            Map<String,Object> base = response(report);
+            String cacheKey = digest(Json.MAPPER.writeValueAsString(base) + "\n" + config.timezone
+                    + "\n" + config.llmEnabled + "\n" + config.llmBaseUrl + "\n" + config.llmModel
                     + "\n" + config.llmApiKey + "\n" + config.llmTimeoutSeconds);
             if (summaryCache.size() >= 100) summaryCache.clear();
             CachedSummary cached = summaryCache.get(cacheKey);
@@ -672,7 +675,6 @@ public final class WorkerService implements AutoCloseable {
                     return Map.of("text", report.text(), "aiSummary", "", "aiStatus", "failed", "aiMessage", "相同报表的 AI 总结正在生成，请稍后重试。");
                 try {
                     Map<String,Object> metrics = new LinkedHashMap<>();
-                    Map<String,Object> base = response(report);
                     for (String field : List.of("startDate", "endDate", "days", "totalCount", "totalFee", "latestCount", "latestFee", "amountsEnabled", "amountSource", "feeComplete", "latestFeeComplete", "missingFeeCount", "channelsBy")) metrics.put(field, base.get(field));
                     for (String field : List.of("amountEstimate", "latestAmountEstimate", "amountCurrency", "amountPriceDate")) {
                         if (base.containsKey(field)) metrics.put(field, base.get(field));

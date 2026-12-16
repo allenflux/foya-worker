@@ -28,7 +28,8 @@ class WorkflowPricingReportTest {
         assertEquals(10, report.amountEstimate().pricedCount());
         assertEquals(18, report.amountEstimate().totalCount());
         assertEquals("count", report.channelsBy());
-        assertTrue(report.text().contains("5.8–8.3（覆盖 10/18 单）"));
+        assertTrue(report.text().contains("区间预估合计（元）：6–8（覆盖 10/18 单）"));
+        assertTrue(report.text().contains("视频生产｜4｜22.2%｜1–4（覆盖 3/4 单）"));
         assertTrue(report.text().contains("8 单缺少适用价格或计费用量"));
         assertTrue(report.workflows().stream().anyMatch(row -> row.name().equals("图片生产") && row.count() == 6));
         assertTrue(report.workflows().stream().anyMatch(row -> row.name().equals("视频生产") && row.count() == 4));
@@ -75,6 +76,17 @@ class WorkflowPricingReportTest {
         assertEquals("count", json.path("channelsBy").asText());
         assertAmount("0.225", json.path("amountEstimate").path("low").decimalValue());
         assertAmount("0.675", json.path("amountEstimate").path("high").decimalValue());
+        assertTrue(report.text().contains("区间预估合计（元）：0–1\n"));
+    }
+
+    @Test void matchingRoundedBoundsDisplayOnceWithoutChangingUnderlyingRange() {
+        var report = new ReportService().build(config(), List.of(day(
+                bucket("paid", "physical-generic", 1, billing("video", "", "", "0", 0, "1", 1, "0", 0)))));
+        assertAmount("0.10", report.amountEstimate().low());
+        assertAmount("0.30", report.amountEstimate().high());
+        assertNull(report.amountEstimate().exactFee());
+        assertTrue(report.text().contains("区间预估合计（元）：0\n"));
+        assertFalse(report.text().contains("0–0"));
     }
 
     @Test void legacyBucketsDoNotAcquireWorkflowPricesFromTheTaskType() {

@@ -30,7 +30,7 @@ class WorkerLlmTest {
     @TempDir Path directory;
     private static final LocalDate END_DATE = LocalDate.of(2026, 10, 29);
     private static final String BOT_TOKEN = "123456:WORKER_LLM_TEST_TOKEN";
-    private static final String SUMMARY = "1. 当日共 4 单，金额 100.25。\n2. 渠道甲金额占比为 74.8%。";
+    private static final String SUMMARY = "1. 当日共 4 单，金额 100。\n2. 渠道甲金额占比为 74.8%。";
     private final AtomicInteger llmCalls = new AtomicInteger();
     private final List<JsonNode> llmPayloads = Collections.synchronizedList(new ArrayList<>());
     private final List<JsonNode> sentMessages = Collections.synchronizedList(new ArrayList<>());
@@ -119,6 +119,7 @@ class WorkerLlmTest {
             configure(worker, mockBase, true, true);
             web.start();
             String original = worker.reportResponse(END_DATE).get("text").toString();
+            assertTrue(original.contains("10/29｜4｜100\n"));
             JsonNode preview = post(web, "/api/summary", 200);
             String expected = original + "\n\n【AI 数据总结】\n" + SUMMARY;
             assertEquals(expected, preview.path("text").asText());
@@ -136,6 +137,8 @@ class WorkerLlmTest {
             assertEquals(original, worker.reportResponse(END_DATE).get("text"), "Source statistics remain unchanged");
 
             JsonNode aggregates = Json.MAPPER.readTree(llmPayloads.getFirst().path("messages").path(1).path("content").asText());
+            assertTrue(llmPayloads.getFirst().path("messages").path(0).path("content").asText().contains("四舍五入到整数"));
+            assertEquals(0, new BigDecimal("100.25").compareTo(aggregates.path("latestFee").decimalValue()));
             assertEquals(END_DATE.toString(), aggregates.path("endDate").asText());
             assertEquals(4, aggregates.path("latestCount").asInt());
             assertTrue(aggregates.path("days").isArray());
@@ -146,6 +149,23 @@ class WorkerLlmTest {
             String payload = llmPayloads.getFirst().toString();
             assertFalse(payload.contains(BOT_TOKEN));
             assertFalse(payload.contains(worker.configs.snapshot().llmApiKey));
+        }
+    }
+
+    @Test
+    void changedAmountsInvalidateSummaryEvenWhenReportTextRoundsToTheSameNumbers() throws Exception {
+        URI mockBase = startMock(200);
+        try (WorkerService worker = TestWorkers.create(directory, new TelegramClient(mockBase))) {
+            configure(worker, mockBase, true, true);
+            String original = worker.reportResponse(END_DATE).get("text").toString();
+            worker.summaryResponse(END_DATE);
+            worker.configs.update(Json.MAPPER.valueToTree(Map.of("taskTypePrices",
+                    Map.of("edit", "25.00", "video", "25.26"))));
+            assertEquals(original, worker.reportResponse(END_DATE).get("text"));
+            worker.summaryResponse(END_DATE);
+            assertEquals(2, llmCalls.get());
+            JsonNode updated = Json.MAPPER.readTree(llmPayloads.getLast().path("messages").path(1).path("content").asText());
+            assertEquals(0, new BigDecimal("100.26").compareTo(updated.path("latestFee").decimalValue()));
         }
     }
 

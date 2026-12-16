@@ -7,6 +7,7 @@ let botSequence = 0;
 const viewNames = {
   home:['首页','Home'],
   overview:['日统计','Daily stats'],
+  bernini:['Bernini 专项监控','Bernini monitor'],
   tasks:['P0 任务','P0 tasks'],
   'hourly-errors':['小时错误监控','Hourly error monitoring'],
   'hourly-pending':['小时 Pending 任务','Hourly pending tasks'],
@@ -31,10 +32,10 @@ const activeHourly = () => hourlyViews[state.view];
 const numberFormat = new Intl.NumberFormat('en-US', {maximumFractionDigits:2});
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const number = (value) => value == null ? '—' : numberFormat.format(Number(value));
-const moneyFormat = new Intl.NumberFormat('en-US', {maximumFractionDigits:12});
+const moneyFormat = new Intl.NumberFormat('en-US', {maximumFractionDigits:0});
 const money = (value) => value == null ? appText('未统计','Unavailable') : moneyFormat.format(Number(value));
 const cnyEstimateFormat = new Intl.NumberFormat('en-US', {
-  style:'currency', currency:'CNY', currencyDisplay:'narrowSymbol', minimumFractionDigits:2, maximumFractionDigits:6
+  style:'currency', currency:'CNY', currencyDisplay:'narrowSymbol', minimumFractionDigits:0, maximumFractionDigits:0
 });
 const displayDate = (date) => typeof date === 'string' ? date.slice(5).replace('-', '/') : '—';
 const icon = (name, className='') => `<svg class="${className}"><use href="#i-${name}"/></svg>`;
@@ -643,10 +644,13 @@ function renderHourlyView(monitor=activeHourly()) {
 }
 
 function renderReport(report) {
-  if (state.report?.endDate !== report?.endDate || state.report?.text !== report?.text) reportAiController?.abort();
-  if (!report || state.summary?.endDate !== report.endDate || state.summary?.rawText !== report.text) state.summary = null;
-  state.report = report;
-  renderReportView(report);
+  // A price change can leave the rounded report text unchanged.
+  if (JSON.stringify(state.report) !== JSON.stringify(report)) {
+    reportAiController?.abort();
+    state.summary = null;
+    state.report = report;
+  }
+  renderReportView(state.report);
 }
 
 function estimateText(estimate) {
@@ -1219,7 +1223,7 @@ $('#summary-button').addEventListener('click',() => withButton('#summary-button'
   const configReference = state.config;
   const controller = new AbortController();
   reportAiController = controller;
-  state.summary = {endDate:report.endDate,rawText:report.text,text:report.text,aiStatus:'pending'};
+  state.summary = {text:report.text,aiStatus:'pending'};
   $('#summary-cancel').classList.remove('hidden');
   $('#summary-timeout').disabled = true;
   renderAiPreview();updateActions();
@@ -1228,15 +1232,15 @@ $('#summary-button').addEventListener('click',() => withButton('#summary-button'
       state.summaryRemaining = remainingSeconds;
       renderSummaryProgress();
     }});
-    if (state.config !== configReference || state.report?.endDate !== report.endDate || state.report?.text !== report.text) return;
-    state.summary = {...result,endDate:report.endDate,rawText:report.text,text:result.aiStatus === 'ok' ? (result.text || report.text) : report.text};
+    if (state.config !== configReference || state.report !== report) return;
+    state.summary = {...result,text:result.aiStatus === 'ok' ? (result.text || report.text) : report.text};
     renderAiPreview();
     if (result.aiStatus === 'failed') showPersistentError(diagnosticError(result.aiMessage || 'AI 总结暂不可用，已保留原始日报。','/api/ai/status',{method:'GET'},null,result.errorDetails),appText('AI 总结','AI summary'));
     toast(result.aiStatus === 'ok' ? appText('AI 总结已加入预览。','AI summary added to preview.')
       : displayServerMessage(result.aiMessage || 'AI 总结未生成，已保留原始日报。','AI summary was not generated. The original report is available.'));
   } catch(error) {
-    if (state.config === configReference && state.report?.endDate === report.endDate && state.report?.text === report.text) {
-      state.summary = {endDate:report.endDate,rawText:report.text,text:report.text,aiStatus:error.name === 'AbortError' ? 'cancelled' : 'failed',aiMessage:error.message};
+    if (state.config === configReference && state.report === report) {
+      state.summary = {text:report.text,aiStatus:error.name === 'AbortError' ? 'cancelled' : 'failed',aiMessage:error.message};
       renderAiPreview();
     }
     if (error.name === 'AbortError') {toast(appText('AI 生成已取消。','AI generation canceled.'));return;}

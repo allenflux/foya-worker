@@ -8,10 +8,12 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='8' fill='%230d6efd'/%3E%3Ctext x='6' y='28' font-size='25' font-family='Arial' font-weight='bold' fill='white'%3EAI%3C/text%3E%3C/svg%3E">
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-sRIl4kxILFvY47J16cr9ZwB07vP4J8+LH7qKQnuqkuIAvNWLzeN8tE5YBujZqJLB" crossorigin="anonymous">
   <link href="/styles.css" rel="stylesheet">
+  <link href="/bernini.css" rel="stylesheet">
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/js/bootstrap.bundle.min.js" integrity="sha384-FKyoEForCGlyvwx9Hj09JcYn3nv7wiPVlz7YYwJrWVcXK/BmnVDxM+D2scQbITxI" crossorigin="anonymous" defer></script>
   <script src="/language.js" defer></script>
   <script src="/app.js" defer></script>
   <script src="/tasks.js" defer></script>
+  <script src="/bernini.js" defer></script>
 </head>
 <body class="app-shell" data-view="home">
 <svg class="svg-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
@@ -57,6 +59,11 @@
         <span class="home-tool-copy"><strong data-en="Daily stats">日统计</strong><span data-en="Daily totals, amounts and channel rankings">成功单数、金额与渠道排行</span></span>
         <svg class="home-tool-arrow" aria-hidden="true"><use href="#i-arrow"/></svg>
       </a></li>
+      <li><a class="home-tool" href="#bernini">
+        <span class="home-tool-icon"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 13h4l4-9 4 16 4-10 2 3h2"/></svg></span>
+        <span class="home-tool-copy"><strong data-en="Bernini monitor">Bernini 专项监控</strong><span data-en="Hourly throughput and processing times over 7 days">视频去水印 · 每小时完成量与处理耗时</span></span>
+        <svg class="home-tool-arrow" aria-hidden="true"><use href="#i-arrow"/></svg>
+      </a></li>
       <li><a class="home-tool" href="#tasks">
         <span class="home-tool-icon"><svg aria-hidden="true"><use href="#i-file"/></svg></span>
         <span class="home-tool-copy"><strong data-en="P0 tasks">P0 任务</strong><span data-en="Filter tasks by time and status">按时间和状态筛选任务</span></span>
@@ -94,6 +101,80 @@
       </a></li>
     </ul>
   </nav>
+</section>
+<section id="view-bernini" class="view" aria-labelledby="bn-title">
+  <header class="bn-heading">
+    <div>
+      <h1 id="bn-title" data-en="Bernini · Video watermark removal">Bernini 视频去水印</h1>
+      <div class="bn-workflow">bernini-r-video-watermark-removal-crypt</div>
+    </div>
+    <div class="bn-actions">
+      <button id="bn-csv" type="button" disabled><svg aria-hidden="true"><use href="#i-download"/></svg><span data-en="Export CSV">导出 CSV</span></button>
+      <button id="bn-print" type="button" disabled><svg aria-hidden="true"><use href="#i-file"/></svg><span data-en="Print / PDF">打印 / PDF</span></button>
+      <button id="bn-refresh" type="button"><svg aria-hidden="true"><use href="#i-refresh"/></svg><span data-en="Refresh">刷新</span></button>
+    </div>
+  </header>
+  <div id="bn-notice" role="status" hidden></div>
+  <div id="bn-report" hidden>
+    <div class="bn-meta"><span id="bn-period"></span><span id="bn-freshness"></span></div>
+    <div id="bn-metrics"></div>
+    <section class="bn-panel bn-compare" aria-labelledby="bn-compare-title">
+      <div class="bn-top">
+        <h2 id="bn-compare-title" data-en="Volume and time per task">任务量与处理耗时对比</h2>
+        <div id="bn-comparisons" class="bn-switch" role="group" aria-label="对比方式" data-en-aria-label="Compare periods">
+          <button type="button" data-mode="day" aria-pressed="true" data-en="Same hours">按日同期</button>
+          <button type="button" data-mode="rolling" aria-pressed="false" data-en="Last 24h">近 24 小时</button>
+        </div>
+      </div>
+      <div id="bn-comparison"></div>
+      <p class="bn-caption" data-en="New tasks are grouped by creation hour. Failure share uses their current status. Elapsed time runs from creation to successful completion, including queueing. P95 covers 95% of those tasks.">新建量按创建时间统计，失败占比取这批任务当前失败数除以新建量。总耗时从创建算到成功完成，包含排队。95% 的成功任务在 P95 时长内完成。</p>
+      <div id="bn-sample" role="status"></div>
+    </section>
+    <section class="bn-panel" aria-labelledby="bn-trend-title">
+      <div class="bn-top">
+        <h2 id="bn-trend-title" data-en="Hourly completions and elapsed time">每小时完成量与总耗时</h2>
+        <div id="bn-ranges" class="bn-switch" role="group" aria-label="趋势范围" data-en-aria-label="Trend range">
+          <button type="button" data-range="24" aria-pressed="false" data-en="24 hours">24 小时</button>
+          <button type="button" data-range="72" aria-pressed="false" data-en="3 days">3 天</button>
+          <button type="button" data-range="168" aria-pressed="true" data-en="7 days">7 天</button>
+        </div>
+      </div>
+      <div class="bn-legend">
+        <span id="bn-series-name" data-en="Tasks per hour">完成量（单）</span>
+        <span data-en="6-hour moving average">6 小时移动平均</span>
+        <span id="bn-extremes"></span>
+      </div>
+      <div id="bn-chart" role="slider" tabindex="0" aria-label="按左右方向键查看每小时完成量和耗时" data-en-aria-label="Use arrow keys to inspect counts and duration" aria-valuemin="1"></div>
+      <p id="bn-insight"></p>
+    </section>
+    <section class="bn-panel bn-daily" aria-labelledby="bn-daily-title">
+      <div class="bn-top">
+        <h2 id="bn-daily-title" data-en="Daily volume and elapsed time">每日任务量与耗时</h2>
+        <span class="bn-caption" id="bn-week"></span>
+      </div>
+      <div class="bn-scroll" role="region" tabindex="0" aria-labelledby="bn-daily-title">
+        <table id="bn-daily" aria-labelledby="bn-daily-title"></table>
+      </div>
+      <p class="bn-caption" data-en="Figures use the hours shown. Averages and percentiles are calculated from individual successful tasks.">首尾日期只统计窗口内的小时。均值、中位数和 P95 均按成功任务逐单计算。</p>
+    </section>
+    <section class="bn-panel" aria-labelledby="bn-table-title">
+      <div class="bn-top">
+        <h2 id="bn-table-title" data-en="Completions by day and hour">逐日分时明细</h2>
+        <div id="bn-detail-mode" class="bn-switch" role="group" aria-label="分时指标" data-en-aria-label="Hourly metric">
+          <button type="button" data-mode="count" aria-pressed="true" data-en="Volume">完成量</button>
+          <button type="button" data-mode="avgSeconds" aria-pressed="false" data-en="Mean time">平均耗时</button>
+          <button type="button" data-mode="p95Seconds" aria-pressed="false" data-en="P95 time">P95 耗时</button>
+        </div>
+        <div id="bn-scale"></div>
+      </div>
+      <div class="bn-scroll" role="region" aria-labelledby="bn-table-title" tabindex="0">
+        <table id="bn-table" aria-labelledby="bn-table-title"></table>
+      </div>
+      <p class="bn-caption" data-en="Each column starts on the hour. Dashes indicate hours outside the window or hours without a usable duration.">列名为小时起点，横线表示不在统计范围内或该小时无可用耗时。</p>
+      <p id="bn-excluded" hidden></p>
+    </section>
+    <p id="bn-method"></p>
+  </div>
 </section>
 <section id="view-hourly-errors" class="view" aria-labelledby="hourly-errors-title">
   <div class="page-heading">

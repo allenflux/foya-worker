@@ -55,7 +55,9 @@ class TaskTypePriceReportTest {
         assertEquals(new BigDecimal("60.0"), report.channels().getFirst().percent());
         var free = report.workflows().stream().filter(row -> row.name().equals("free")).findFirst().orElseThrow();
         assertEquals(BigDecimal.ZERO, free.fee()); assertEquals(0, free.missingFeeCount());
-        assertTrue(report.text().contains("10/29｜8｜6.25"));
+        assertTrue(report.text().contains("10/29｜8｜6\n"));
+        assertTrue(report.text().contains("1. beta｜6｜4｜60.0%"));
+        assertTrue(report.text().contains("2. alpha｜2｜3｜40.0%"));
         assertTrue(report.text().endsWith("金额按 task_type 单价映射计算"));
         assertArrayEquals(before, Json.MAPPER.writeValueAsBytes(raw));
     }
