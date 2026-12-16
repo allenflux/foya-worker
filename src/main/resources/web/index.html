@@ -84,6 +84,11 @@
         <span class="home-tool-copy"><strong data-en="Task lookup">单条查询</strong><span data-en="Search by Task ID or UUID">按 Task ID 或 UUID 查找</span></span>
         <svg class="home-tool-arrow" aria-hidden="true"><use href="#i-arrow"/></svg>
       </a></li>
+      <li><a class="home-tool" href="#task-workflows">
+        <span class="home-tool-icon"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M3 14.5h18M11 9v11"/></svg></span>
+        <span class="home-tool-copy"><strong data-en="Task workflows">工作流对照表</strong><span data-en="Task type → Workflow name · Updated daily">Task type → Workflow name · 每日更新</span></span>
+        <svg class="home-tool-arrow" aria-hidden="true"><use href="#i-arrow"/></svg>
+      </a></li>
       <li><a class="home-tool" href="#settings">
         <span class="home-tool-icon"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span>
         <span class="home-tool-copy"><strong data-en="Settings">配置</strong><span data-en="Data sources, bots and report schedules">数据源、机器人与发送计划</span></span>
@@ -250,7 +255,7 @@
   </dialog>
 </section>
 <section id="view-overview" class="view" aria-labelledby="overview-title">
-          <div class="page-heading d-flex flex-wrap justify-content-between align-items-center gap-3 mb-3"><div><h1 id="overview-title" class="h5 mb-0" data-en="Daily stats">日统计</h1><p class="page-description" data-en="Daily totals, channels, and workflows.">每日趋势、渠道与工作流表现，一处查看。</p></div><div class="d-flex flex-wrap align-items-center gap-2"><label class="input-group input-group-sm date-control"><span class="input-group-text"><svg><use href="#i-calendar"/></svg><span class="ms-2" data-en="Through">统计截至</span></span><input class="form-control" type="date" id="end-date" aria-label="统计结束日期" data-en-aria-label="Report end date"></label><button class="btn btn-primary btn-sm d-inline-flex align-items-center gap-2" id="pull-button"><svg><use href="#i-refresh"/></svg><span data-en="Refresh stats">刷新统计</span></button><button class="btn btn-outline-secondary btn-sm hidden" id="pull-billing-usage" type="button" data-en="Fetch billing usage for selected date">补拉所选日期计费用量</button></div></div>
+          <div class="page-heading d-flex flex-wrap justify-content-between align-items-center gap-3 mb-3"><div><h1 id="overview-title" class="h5 mb-0" data-en="Daily stats">日统计</h1><p class="page-description" data-en="Daily totals, channels, and workflows.">每日趋势、渠道与工作流表现，一处查看。</p></div><div class="d-flex flex-wrap align-items-center gap-2"><label class="input-group input-group-sm date-control"><span class="input-group-text"><svg><use href="#i-calendar"/></svg><span class="ms-2" data-en="Through">统计截至</span></span><input class="form-control" type="date" id="end-date" aria-label="统计结束日期" data-en-aria-label="Report end date"></label><button class="btn btn-primary btn-sm d-inline-flex align-items-center gap-2" id="pull-button"><svg><use href="#i-refresh"/></svg><span data-en="Refresh stats">刷新统计</span></button><button class="btn btn-outline-secondary btn-sm" id="pull-billing-usage" type="button" title="从 P0 重新读取所选日期的任务，成功后替换当天汇总，包括计费用量和工作流名称。" data-en-title="Fetch tasks again from P0 and replace the selected day’s summary, including billing usage and workflow names, on success." data-en="Re-fetch selected day">重新拉取所选日</button></div></div>
           <div id="job-banner" class="alert alert-info hidden d-flex flex-wrap align-items-center gap-2 py-2 small" role="status"><svg class="spinning"><use href="#i-refresh"/></svg><span id="job-message"></span><a class="alert-link ms-auto" href="#logs" data-en="View logs →">查看记录 →</a></div>
           <div id="setup-banner" class="d-none"></div>
           <div class="row g-3 mb-3 overview-metrics">
@@ -410,9 +415,38 @@
               <div class="col-12"><label class="form-label small" for="llm-api-key" data-en="Model API Key">模型 API Key</label><input class="form-control form-control-sm" id="llm-api-key" name="llmApiKey" type="password" autocomplete="new-password" placeholder="输入模型服务的 API Key" data-en-placeholder="Enter the model service API Key"><div class="form-text" id="llm-key-hint" data-en="Leave blank to keep the existing key. Saved keys are hidden and excluded from exports.">密钥不会回显；留空保留当前值，不包含在导出配置中。</div><label class="form-check d-flex gap-2 mt-2 small hidden" id="clear-llm-wrap"><input class="form-check-input" name="clearLlmApiKey" type="checkbox"><span data-en="Clear the saved model API Key">清除已保存的模型 API Key</span></label><div class="form-text hidden" id="clear-llm-hint" data-en="Environment variables take precedence. The original report still sends if AI cannot run.">环境变量始终优先；没有可用密钥时 AI 总结可能无法生成，原始日报仍会发送。</div></div>
             </div><div class="alert alert-info small mt-3 mb-0" data-en="AI reads aggregate data only. When enabled, daily reports and hourly error reports can include a summary. Hourly summaries use up to 20 seconds. Preview daily summaries in Daily stats. Reports still send if AI times out or fails.">AI 只读取汇总数据。启用后可为日报和小时错误汇总附加解读，小时解读最多等待 20 秒。日报解读可在统计概览预览。超时或失败时仍发送原始统计。</div></div><div class="card-footer bg-white d-flex flex-wrap justify-content-between align-items-center gap-2"><span class="small text-body-secondary" data-en="The test calls the model only and sends no Telegram messages.">测试仅请求模型服务，不发送 Telegram 消息。</span><button type="button" class="btn btn-outline-primary btn-sm" id="test-llm"><span data-en="Test AI connection">测试 AI 连接</span></button></div></div></div></div></div><div class="d-flex flex-wrap align-items-center justify-content-between gap-2"><span class="small text-body-secondary" id="save-state" data-en="Settings are stored on the server.">配置仅保存在服务所在机器。</span><button class="btn btn-primary btn-sm d-inline-flex align-items-center gap-2" type="submit" id="save-config"><svg><use href="#i-check"/></svg><span data-en="Save settings">保存配置</span></button></div>
           </form></section>
+<section id="view-task-workflows" class="view" aria-labelledby="task-workflows-title">
+  <div class="page-heading">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-3">
+      <h1 id="task-workflows-title" class="h5 mb-0" data-en="Task types and workflows">工作流对照表</h1>
+      <div class="d-flex flex-wrap gap-2">
+        <a class="btn btn-outline-secondary btn-sm d-inline-flex align-items-center gap-2" href="/api/task-workflows" target="_blank" rel="noopener"><svg aria-hidden="true"><use href="#i-file"/></svg><span data-en="View JSON">查看 JSON</span></a>
+        <button class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-2" id="task-workflows-refresh" type="button"><svg aria-hidden="true"><use href="#i-refresh"/></svg><span data-en="Refresh">刷新</span></button>
+      </div>
+    </div>
+    <p class="page-description" data-en="Updated daily across all P0 statuses, including failed and pending tasks. Each task type keeps its latest nonempty workflow name by creation time. Inactive types stay listed. Manual display names have no effect.">每天汇总 P0 全部状态的任务，包括失败和 Pending。按任务创建时间保留每种类型最新的非空名称。当天未出现的类型保留历史记录，手动显示名不影响此表。</p>
+  </div>
+  <details class="alert alert-warning" id="task-workflows-warning" hidden>
+    <summary id="task-workflows-warning-title"></summary>
+    <p class="my-2"><span data-en="Older summaries had multiple names on the same day without task creation times. In">旧汇总里，同一天有多个名称，缺少任务创建时间。请在</span> <a href="#overview" data-en="Daily stats">日统计</a> <span data-en="select each date below and choose “Re-fetch selected day”.">选择下列日期，点击「重新拉取所选日」。</span></p>
+    <ul id="task-workflows-unresolved" class="mb-0"></ul>
+  </details>
+  <div class="d-flex flex-wrap gap-2 align-items-center justify-content-between mb-3">
+    <label class="task-workflows-search">
+      <svg aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="task-workflows-search" type="search" class="form-control" spellcheck="false" aria-label="搜索任务类型或工作流名称" data-en-aria-label="Search by task type or workflow name" placeholder="搜索任务类型或工作流名称" data-en-placeholder="Search by task type or workflow name">
+    </label>
+    <span class="small text-body-secondary" id="task-workflows-summary" role="status"></span>
+  </div>
+  <table class="table table-hover align-middle small" id="task-workflows-table" aria-labelledby="task-workflows-title" hidden>
+    <thead class="table-light"><tr><th scope="col">Task type</th><th scope="col">Workflow name</th><th scope="col" data-en="Last seen">最近出现日期</th></tr></thead>
+    <tbody id="task-workflows-rows"></tbody>
+  </table>
+  <p class="text-center small text-body-secondary py-4" id="task-workflows-message" role="status"></p>
+</section>
 <section id="view-mappings" class="view" aria-labelledby="mapping-title">
           <div class="page-heading d-flex flex-wrap justify-content-between align-items-center gap-3 mb-3"><div><h1 id="mapping-title" class="h5 mb-0" data-en="Mappings">映射配置</h1><p class="page-description" data-en="Manage channel and workflow names and unit prices.">统一渠道、工作流名称与金额单价。</p></div><button class="btn btn-outline-secondary btn-sm d-inline-flex align-items-center gap-2" id="export-mappings"><svg><use href="#i-download"/></svg><span data-en="Export mappings">导出映射</span></button></div>
-          <p class="small text-body-secondary" data-en="Name mappings contain no API keys. Changes take effect without a new pull.">名称映射不保存 apikey；修改后无需重新拉取数据。</p>
+          <p class="small text-body-secondary"><span data-en="Name mappings contain no API keys. Changes take effect without a new pull.">名称映射不保存 apikey；修改后无需重新拉取数据。</span> <a href="#task-workflows" data-en="View original P0 workflow names">查看 P0 工作流对照表</a></p>
           <form id="mapping-form">
             <section class="card mb-3" aria-labelledby="workflow-price-title">
               <div class="card-header bg-white px-3 py-2"><h2 class="h6 mb-0" id="workflow-price-title" data-en="Workflow billing catalog">工作流计费价目</h2></div>

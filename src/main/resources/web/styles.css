@@ -240,6 +240,25 @@ textarea.form-control { padding: 13px 14px; line-height: 1.8; font-size: 13px; }
 #view-logs .row > div > .card > .card-body { padding: 16px !important; overflow-wrap: anywhere; }
 #config-form, #mapping-form { max-width: 1120px; margin-inline: auto; }
 #view-mappings > p { max-width: 1120px; margin-inline: auto; }
+#view-task-workflows { max-width: 1120px; margin-inline: auto; }
+.task-workflows-search { position: relative; width: min(100%, 24rem); }
+.task-workflows-search svg { position: absolute; top: 12px; left: 12px; color: var(--app-muted); pointer-events: none; }
+#task-workflows-search { width: 100%; padding-left: 40px; }
+#task-workflows-warning, #task-workflows-table td { overflow-wrap: anywhere; }
+#task-workflows-table { width: 100%; table-layout: fixed; }
+#task-workflows-table thead { position: sticky; top: 0; background: var(--app-soft); }
+#task-workflows-table td { font-size: 13px; white-space: pre-wrap; }
+#task-workflows-table :is(th,td):last-child { width: 9rem; text-align: right; color: var(--app-muted); }
+@media (max-width: 575px) {
+  #task-workflows-search { font-size: 16px; }
+  #task-workflows-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #task-workflows-table:not([hidden]), #task-workflows-table tbody, #task-workflows-table tr { display: block; }
+  #task-workflows-table tr { padding: 8px 0; border-top: 1px solid var(--app-line); }
+  #task-workflows-table td, #task-workflows-table td:last-child {
+    display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); gap: 8px; width: auto; padding: 4px; text-align: left;
+  }
+  #task-workflows-table td::before { content: attr(data-label); font: 550 12px/1.7 var(--bs-body-font-family); color: var(--app-muted); }
+}
 #view-settings .accordion { --bs-accordion-border-width: 0; --bs-accordion-border-radius: var(--app-radius); }
 #view-settings .accordion-item + .accordion-item { margin-top: 10px; }
 .accordion-button { border-radius: var(--app-radius) !important; background: var(--app-soft); font-size: 14px; font-weight: 550; color: var(--app-ink); box-shadow: none !important; }

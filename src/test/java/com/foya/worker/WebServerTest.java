@@ -57,7 +57,7 @@ class WebServerTest {
 
     @Test
     void backendApisAndPageAreAvailableWithoutPassword() throws Exception {
-        for (String path : new String[]{"/api/config", "/api/status", "/api/mappings"}) {
+        for (String path : new String[]{"/api/config", "/api/status", "/api/mappings", "/api/task-workflows", "/api/task-workflows/details"}) {
             assertEquals(200, send(request(path).GET()).statusCode(), path + " should allow direct access");
         }
         HttpResponse<String> page = send(request("/").GET());
@@ -165,9 +165,11 @@ class WebServerTest {
         int home = response.body().indexOf("id=\"view-home\"");
         assertTrue(home >= 0);
         String homeSection = response.body().substring(home, response.body().indexOf("</section>", home));
-        for (String route : List.of("overview", "bernini", "tasks", "task-lookup", "hourly-errors", "settings", "mappings", "logs"))
+        for (String route : List.of("overview", "bernini", "tasks", "task-lookup", "task-workflows", "hourly-errors", "settings", "mappings", "logs"))
             assertTrue(homeSection.contains("href=\"#" + route + "\""), route);
         assertTrue(response.body().contains("id=\"view-bernini\""));
+        assertTrue(response.body().contains("id=\"view-task-workflows\""));
+        assertTrue(response.body().contains("href=\"/api/task-workflows\""));
         for (String path : List.of("/bernini.css", "/bernini.js")) {
             assertTrue(response.body().contains(path));
             var asset = send(request(path).GET());

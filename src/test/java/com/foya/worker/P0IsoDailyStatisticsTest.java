@@ -35,7 +35,9 @@ class P0IsoDailyStatisticsTest {
             source.add(row("hour-" + hour + "-start", isoMicros.format(start), 2));
             source.add(row("hour-" + hour + "-middle", isoMicros.format(start.plusMinutes(15)), 2));
             source.add(row("hour-" + hour + "-last-micro", isoMicros.format(start.plusHours(1).minusNanos(1000)), 2));
-            source.add(row("hour-" + hour + "-failed", isoMicros.format(start.plusMinutes(30)), -1));
+            for (int status : List.of(-1, 0, 1, 3, 42)) {
+                source.add(row("hour-" + hour + "-status-" + status, isoMicros.format(start.plusMinutes(30)), status));
+            }
         }
         source.add(row("previous-day", isoMicros.format(date.atStartOfDay().minusNanos(1000)), 2));
         source.add(row("next-day", isoMicros.format(date.plusDays(1).atStartOfDay()), 2));
@@ -54,12 +56,12 @@ class P0IsoDailyStatisticsTest {
             }
             String start = query.get("start_time"), end = query.get("end_time");
             requestedHours.add(start);
-            if (!"2".equals(query.get("status")) || !"true".equals(exchange.getRequestHeaders().getFirst("canary"))
+            if (query.containsKey("status") || !"true".equals(exchange.getRequestHeaders().getFirst("canary"))
                     || !start.matches("\\d{4}-\\d{2}-\\d{2}T\\d{2}:00:00\\.000000")
                     || !end.matches("\\d{4}-\\d{2}-\\d{2}T\\d{2}:59:59\\.999999")) contract.set(false);
             // Deliberately use the source's lexicographic comparisons. A space-formatted request
             // returns no same-day hours, while its final cross-midnight window returns the whole day.
-            List<Map<String, Object>> matches = source.stream().filter(row -> (int) row.get("status") == 2)
+            List<Map<String, Object>> matches = source.stream()
                     .filter(row -> row.get("created_at").toString().compareTo(start) >= 0
                             && row.get("created_at").toString().compareTo(end) <= 0).toList();
             int page = Integer.parseInt(query.get("page")), size = Integer.parseInt(query.get("page_size"));
@@ -77,10 +79,16 @@ class P0IsoDailyStatisticsTest {
             config.p0MaxAttempts = 1;
             DailyStats result = new StatsService(new LocalTestDailyCacheStore(directory)).pullDay(config, date, false, null);
             assertEquals(72, result.totalCount, "must count the whole day, not only its final hour");
+            assertEquals(1, result.buckets.size(), "only successful tasks belong in billing buckets");
             assertEquals(72, result.buckets.getFirst().count(), "business task_id and id repeats are distinct UUID records");
+            assertEquals(72, result.totalFee.intValueExact(), "ignore non-success fees");
+            assertEquals(6, result.latestWorkflows.size());
+            for (int status : List.of(-1, 0, 1, 2, 3, 42)) {
+                assertEquals("workflow-" + status, result.latestWorkflows.get("type-" + status).workflowName());
+            }
             assertEquals(24, requests.get());
             assertEquals(24, requestedHours.size());
-            assertTrue(contract.get(), "status=2, canary, ISO microseconds and inclusive upper bounds must reach p0");
+            assertTrue(contract.get(), "one unfiltered request per hour, with canary, ISO microseconds and inclusive upper bounds");
         } finally {
             upstream.stop(0);
             threads.shutdownNow();
@@ -89,6 +97,7 @@ class P0IsoDailyStatisticsTest {
 
     private static Map<String, Object> row(String uuid, String created, int status) {
         return Map.of("uuid", uuid, "id", "repeated-id", "task_id", "same-business-task",
-                "task_type", "image", "hash_key", "channel", "created_at", created, "status", status);
+                "task_type", "type-" + status, "workflow_name", "workflow-" + status, "hash_key", "channel",
+                "created_at", created, "status", status, "fee", status == 2 ? 1 : 900);
     }
 }

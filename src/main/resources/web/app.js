@@ -12,6 +12,7 @@ const viewNames = {
   'hourly-errors':['小时错误监控','Hourly error monitoring'],
   'hourly-pending':['小时 Pending 任务','Hourly pending tasks'],
   'task-lookup':['单条任务查询','Task lookup'],
+  'task-workflows':['工作流对照表','Task workflows'],
   settings:['配置','Settings'],
   mappings:['映射','Mappings'],
   logs:['记录','Logs']
@@ -21,6 +22,8 @@ let overviewOpened = false;
 let reportSequence = 0;
 let mappingsLoaded = false;
 let mappingsLoading = false;
+let taskWorkflowData = null;
+let taskWorkflowRequest = null;
 let workflowPriceSummary = null;
 let pendingWorkflowPrices = null;
 const hourlyViews = {
@@ -289,6 +292,10 @@ function setView(event) {
   }
   if (target === 'logs' && state.config) refreshStatus().catch(handleError);
   if (target === 'tasks') window.P0Tasks?.activate();
+  if (switched) {
+    taskWorkflowRequest?.abort();
+    if (target === 'task-workflows') void loadTaskWorkflows();
+  }
   loadModule(target);
 }
 
@@ -676,7 +683,6 @@ function renderReportView(report) {
   $('#workflow-empty').classList.toggle('hidden',Boolean(report?.workflows?.length));
   const amountsPaused = report?.amountsEnabled !== true;
   const workflowAmounts = !amountsPaused && report?.amountSource === 'workflow_price_rule';
-  $('#pull-billing-usage').classList.toggle('hidden',!workflowAmounts);
   const amountHeading = workflowAmounts ? appText('预估金额（元）','Estimate (CNY)') : appText('金额','Amount');
   $('#daily-amount-heading').textContent = amountHeading;
   $('#channel-amount-heading').textContent = amountHeading;
@@ -854,6 +860,7 @@ function renderStatus(status) {
     else {
       toast(appText('任务已完成。','Job completed.'));
       if (overviewOpened) void loadReport({silent:true});
+      if (state.view === 'task-workflows') void loadTaskWorkflows();
     }
   }
   if (status.job && (status.job.state === 'failed' || status.job.error)) {
@@ -983,6 +990,66 @@ function renderWorkflowPriceSummary() {
     `Imported · ${date || 'No date'} · ${workflowCount} workflows · ${skuCount} tiers`)
     : appText('尚未导入工作流价目。','No workflow catalog imported.');
 }
+
+function renderTaskWorkflows() {
+  const loading = Boolean(taskWorkflowRequest);
+  $('#task-workflows-refresh').disabled = loading;
+  $('#task-workflows-refresh svg').classList.toggle('spinning',loading);
+  const search = $('#task-workflows-search');
+  search.disabled = !taskWorkflowData?.entries.length;
+  const query = search.value.trim().toLowerCase();
+  const {entries=[],throughDate,unresolved=[]} = taskWorkflowData || {};
+  $('#task-workflows-warning').hidden = !unresolved.length;
+  if (unresolved.length) {
+    const count = number(unresolved.length);
+    $('#task-workflows-warning-title').textContent = appText(
+      `${count} 个任务类型的最新名称待确认，已从对照表和 JSON 中省略`,
+      `Unresolved names excluded from the table and JSON (${count})`);
+    $('#task-workflows-unresolved').innerHTML = unresolved.map(row =>
+      `<li>${escapeHtml(row.lastSeenDate)} · <span class="font-monospace">${escapeHtml(row.taskType)}</span></li>`).join('');
+  }
+  const rows = query ? entries.filter(row =>
+    row.taskType.toLowerCase().includes(query) || row.workflowName.toLowerCase().includes(query)) : entries;
+  const total = number(entries.length);
+  const count = query ? appText(`匹配 ${number(rows.length)} / ${total} 条`,`Showing ${number(rows.length)} of ${total}`)
+    : appText(`共 ${total} 个任务类型`,`${total} task ${entries.length === 1 ? 'type' : 'types'}`);
+  $('#task-workflows-summary').textContent = taskWorkflowData
+    ? count + (throughDate ? appText(` · 数据截至 ${throughDate}`,` · Data through ${throughDate}`) : '') : '';
+  $('#task-workflows-table').hidden = !rows.length;
+  $('#task-workflows-rows').innerHTML = rows.map(row => `<tr>
+    <td data-label="Task type" class="font-monospace">${escapeHtml(row.taskType)}</td>
+    <td data-label="Workflow name" class="font-monospace">${escapeHtml(row.workflowName)}</td>
+    <td data-label="${appText('最近出现日期','Last seen')}">${escapeHtml(row.lastSeenDate)}</td>
+  </tr>`).join('');
+  const message = $('#task-workflows-message');
+  message.hidden = Boolean(rows.length);
+  if (loading) message.textContent = appText('正在读取工作流对照表…','Loading task workflows…');
+  else if (!taskWorkflowData) message.textContent = appText('读取失败，请刷新重试。','Could not load task workflows. Refresh to retry.');
+  else if (!entries.length) message.textContent = appText('每日统计中还没有可用的工作流名称。','No workflow names are available in the daily statistics yet.');
+  else if (!rows.length) message.textContent = appText('未找到匹配项，请换个关键词。','No matches. Try a different search.');
+}
+
+async function loadTaskWorkflows() {
+  taskWorkflowRequest?.abort();
+  const request = new AbortController();
+  taskWorkflowRequest = request;
+  taskWorkflowData = null;
+  renderTaskWorkflows();
+  try {
+    const data = await api('/api/task-workflows/details',{signal:request.signal,timeoutMs:180000});
+    if (!request.signal.aborted) taskWorkflowData = data;
+  } catch(error) {
+    if (!request.signal.aborted) handleError(error,appText('读取工作流对照表','Load task workflows'));
+  } finally {
+    if (taskWorkflowRequest === request) {
+      taskWorkflowRequest = null;
+      renderTaskWorkflows();
+    }
+  }
+}
+
+$('#task-workflows-refresh').addEventListener('click',loadTaskWorkflows);
+$('#task-workflows-search').addEventListener('input',renderTaskWorkflows);
 
 function renderMappings(mappings) {
   $('#channel-map').value=JSON.stringify(mappings.channelNames || {},null,2);
@@ -1197,7 +1264,7 @@ for (const [buttonId,force] of [['#pull-button',false],['#pull-billing-usage',tr
     updateActions();
     await api('/api/pull',{method:'POST',body:JSON.stringify({endDate:$('#end-date').value,force})});
     state.startedJob = true;
-    toast(force ? appText('已开始补拉所选日期的计费用量。','Fetching billing usage for the selected date.')
+    toast(force ? appText('已开始重新拉取所选日的统计数据。','Re-fetching statistics for the selected day.')
       : appText('已开始拉取，缺失的历史日期会自动补齐。','Refresh started. Missing report days will be filled in.'));
     await refreshStatus();
   },['提交任务','Starting…']));
@@ -1379,6 +1446,7 @@ window.addEventListener('unhandledrejection',() => {
 window.addEventListener('hashchange',setView);
 window.addEventListener('app-language-change',() => {
   renderViewName();
+  if (state.view === 'task-workflows') renderTaskWorkflows();
   if (state.connected != null) setConnected(state.connected);
   if (state.config) renderConfigLabels(state.config);
   renderBotLanguage();

@@ -32,7 +32,7 @@ class P0StatisticsTest {
                 String[] pieces = part.split("=", 2);
                 query.put(pieces[0], URLDecoder.decode(pieces[1], StandardCharsets.UTF_8));
             }
-            if (!"2".equals(query.get("status"))) headersValid.set(false);
+            if (query.containsKey("status")) headersValid.set(false);
             byte[] bytes = respond.apply(query).getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, bytes.length);

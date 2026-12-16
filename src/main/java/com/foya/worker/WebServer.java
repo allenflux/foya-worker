@@ -59,6 +59,8 @@ public final class WebServer implements AutoCloseable {
                     worker.jobs.log("info", "后台配置已保存"); json(exchange, 200, config);
                 }
                 case "GET /api/mappings" -> json(exchange, 200, worker.configs.mappings());
+                case "GET /api/task-workflows" -> json(exchange, 200, worker.taskWorkflows().names());
+                case "GET /api/task-workflows/details" -> json(exchange, 200, worker.taskWorkflows());
                 case "PUT /api/mappings" -> {
                     JsonNode input = body(exchange);
                     if (worker.jobs.isRunning()) throw new IllegalStateException("任务运行期间请等待完成后修改映射配置。");

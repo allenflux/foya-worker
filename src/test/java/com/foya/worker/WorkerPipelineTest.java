@@ -52,7 +52,7 @@ class WorkerPipelineTest {
             if (!"true".equals(exchange.getRequestHeaders().getFirst("canary"))) invalidRequests.add("canary header missing");
             if (exchange.getRequestHeaders().getFirst("apikey") != null) invalidRequests.add("anonymous request unexpectedly included apikey");
             Map<String, String> query = query(exchange);
-            if (!"2".equals(query.get("status")) || !"1000".equals(query.get("page_size")) || !"1".equals(query.get("page")))
+            if (query.containsKey("status") || !"1000".equals(query.get("page_size")) || !"1".equals(query.get("page")))
                 invalidRequests.add("unexpected status/page parameters");
             try {
                 LocalDateTime hour = LocalDateTime.parse(query.get("start_time"));

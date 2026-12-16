@@ -20,12 +20,14 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -41,6 +43,7 @@ class RemoteCacheWorkerPipelineTest {
         LocalDate day = LocalDate.now(ZoneId.of("Asia/Shanghai")).minusDays(1);
         AtomicInteger p0Calls = new AtomicInteger();
         AtomicInteger downloads = new AtomicInteger();
+        AtomicReference<String> finalHourName = new AtomicReference<>("a-original");
         ConcurrentLinkedQueue<RemoteObject> objects = new ConcurrentLinkedQueue<>();
         var fixtureThreads = Executors.newVirtualThreadPerTaskExecutor();
         HttpServer fixture = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -48,10 +51,20 @@ class RemoteCacheWorkerPipelineTest {
         String fixtureBase = "http://127.0.0.1:" + fixture.getAddress().getPort();
         fixture.createContext("/api/tasks/list", exchange -> {
             p0Calls.incrementAndGet();
-            LocalDateTime hour = LocalDateTime.parse(query(exchange).get("start_time"));
-            reply(exchange, 200, Map.of("code", 0, "data", Map.of("total", 1, "has_more", false,
-                    "list", List.of(Map.of("id", hour.toString(), "hash_key", "remote_hash", "task_type", "remote_type",
-                            "created_at", hour.plusMinutes(15).toString(), "status", 2)))));
+            var params = query(exchange);
+            if (params.containsKey("status")) {
+                reply(exchange, 400, Map.of("error", "daily pull must include all statuses"));
+                return;
+            }
+            LocalDateTime hour = LocalDateTime.parse(params.get("start_time"));
+            List<Map<String, Object>> rows = new ArrayList<>();
+            rows.add(task(hour.plusMinutes(15), 2, "remote_type", "z-more-frequent"));
+            if (hour.getHour() == 23) {
+                rows.add(task(hour.plusMinutes(50), 3, "remote_type", "  "));
+                rows.add(task(hour.plusMinutes(40), -1, "remote_type", finalHourName.get()));
+                rows.add(task(hour.plusMinutes(30), 0, "pending_only", "pending-workflow"));
+            }
+            reply(exchange, 200, Map.of("code", 0, "data", Map.of("total", rows.size(), "has_more", false, "list", rows)));
         });
         fixture.createContext("/upload", exchange -> {
             String multipart = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
@@ -81,6 +94,8 @@ class RemoteCacheWorkerPipelineTest {
         fixture.start();
         Map<String, Object> startupConfig = Map.of("cacheUploadUrl", fixtureBase + "/upload",
                 "p0Endpoint", fixtureBase + "/api/tasks/list", "timezone", "Asia/Shanghai",
+                "workflowNames", Map.of("remote_type", "Manual display name"),
+                "amountsEnabled", true, "taskTypePrices", Map.of("remote_type", "2.50"),
                 "reportDays", 1, "p0MaxAttempts", 1, "llmEnabled", false);
         // Install loopback endpoints before construction as well, so even future startup probes stay local.
         FilesSupport.writeJson(runtime.resolve("config.json"), startupConfig);
@@ -97,10 +112,18 @@ class RemoteCacheWorkerPipelineTest {
                 assertEquals(200, response.statusCode(), response.body());
                 JsonNode report = Json.MAPPER.readTree(response.body());
                 assertEquals(24, report.path("latestCount").asLong());
+                assertEquals(60, report.path("latestFee").decimalValue().intValueExact());
+                assertEquals(1, report.path("workflows").size());
+                assertEquals("Manual display name", report.path("workflows").get(0).path("name").asText());
                 original = report.path("text").asText();
+                assertWorkflowApis(http, base, day, "a-original");
                 assertEquals(24, p0Calls.get());
                 assertEquals(1, objects.size());
-                assertEquals(24, Json.MAPPER.readTree(objects.element().json()).path("totalCount").asLong());
+                JsonNode cached = Json.MAPPER.readTree(objects.element().json());
+                assertEquals(24, cached.path("totalCount").asLong());
+                assertEquals(24, cached.path("totalFee").decimalValue().intValueExact());
+                assertEquals(1, cached.path("buckets").size());
+                assertEquals("z-more-frequent", cached.path("buckets").get(0).path("billing").path("workflowName").asText());
                 assertNoLocalCache(runtime);
             }
             int previousDownloads = downloads.get();
@@ -109,24 +132,58 @@ class RemoteCacheWorkerPipelineTest {
                  WebServer web = new WebServer(restarted, "127.0.0.1", 0)) {
                 web.start();
                 String base = "http://127.0.0.1:" + web.port();
+                assertWorkflowApis(http, base, day, "a-original");
+                assertEquals(previousDownloads + 1, downloads.get(), "both workflow endpoints should share one remote download");
                 HttpResponse<String> response = request(http, base, "GET", "/api/report?endDate=" + day, null);
                 assertEquals(200, response.statusCode(), response.body());
                 JsonNode report = Json.MAPPER.readTree(response.body());
                 assertEquals(24, report.path("latestCount").asLong());
                 assertEquals(original, report.path("text").asText());
-                assertTrue(downloads.get() > previousDownloads, "restart must fetch the day from remote storage");
                 HttpResponse<String> statusResponse = request(http, base, "GET", "/api/status", null);
                 assertEquals(200, statusResponse.statusCode(), statusResponse.body());
                 JsonNode status = Json.MAPPER.readTree(statusResponse.body());
                 assertEquals(day.toString(), status.path("cacheDays").get(0).asText());
                 assertEquals(24, p0Calls.get(), "restarted reporting must reuse the uploaded day");
                 assertEquals(1, objects.size(), "reporting must not create duplicate uploads");
+
+                finalHourName.set("b-revised");
+                assertEquals(202, request(http, base, "POST", "/api/pull",
+                        Map.of("endDate", day.toString(), "force", true)).statusCode());
+                awaitJob(restarted);
+                assertWorkflowApis(http, base, day, "b-revised");
+                assertEquals(48, p0Calls.get(), "only the two daily pulls should query P0");
+                assertEquals(previousDownloads + 1, downloads.get(), "reuse the newly uploaded revision in memory");
+                assertEquals(2, objects.size(), "the new revision must supersede the retained old one");
                 assertNoLocalCache(runtime);
             }
         } finally {
             fixture.stop(0);
             fixtureThreads.shutdownNow();
         }
+    }
+
+    private static Map<String, Object> task(LocalDateTime created, int status, String type, String workflow) {
+        return Map.of("id", created.toString(), "hash_key", "remote_hash", "task_type", type,
+                "workflow_name", workflow, "created_at", created.toString(), "status", status, "fee", status == 2 ? 1 : 900);
+    }
+
+    private static void assertWorkflowApis(HttpClient http, String base, LocalDate day, String name) throws Exception {
+        var direct = HttpRequest.newBuilder(URI.create(base + "/api/task-workflows")).timeout(Duration.ofSeconds(3)).GET().build();
+        var response = http.send(direct, HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, response.statusCode(), response.body());
+        var expected = Map.of("remote_type", name, "pending_only", "pending-workflow");
+        assertEquals(Json.MAPPER.valueToTree(expected), Json.MAPPER.readTree(response.body()));
+        var details = request(http, base, "GET", "/api/task-workflows/details", null);
+        assertEquals(200, details.statusCode(), details.body());
+        JsonNode snapshot = Json.MAPPER.readTree(details.body());
+        assertEquals(day.toString(), snapshot.path("throughDate").asText());
+        assertEquals(expected.size(), snapshot.path("entries").size());
+        Map<String, String> names = new HashMap<>();
+        for (JsonNode entry : snapshot.path("entries")) {
+            names.put(entry.path("taskType").asText(), entry.path("workflowName").asText());
+            assertEquals(day.toString(), entry.path("lastSeenDate").asText());
+        }
+        assertEquals(expected, names);
     }
 
     private static Map<String, Object> metadata(String base, RemoteObject object) {

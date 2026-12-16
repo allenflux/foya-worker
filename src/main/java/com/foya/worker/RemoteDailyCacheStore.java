@@ -113,9 +113,16 @@ public final class RemoteDailyCacheStore implements DailyCacheStore {
         return result;
     }
 
-    public List<LocalDate> dates(AppConfig config, String fingerprint) throws IOException {
+    @Override public List<LocalDate> dates(AppConfig config, String fingerprint) throws IOException {
+        return List.copyOf(versions(config, fingerprint).keySet());
+    }
+
+    @Override public Map<LocalDate, String> versions(AppConfig config, String fingerprint) throws IOException {
         URI origin = origin(config); requireFingerprint(fingerprint);
-        return inventory(origin, fingerprint, false).stream().map(RemoteFile::date).distinct().sorted(Comparator.reverseOrder()).toList();
+        // The inventory is sorted newest day first, newest revision first within each day.
+        Map<LocalDate, String> versions = new LinkedHashMap<>();
+        for (RemoteFile file : inventory(origin, fingerprint, false)) versions.putIfAbsent(file.date, file.filename);
+        return versions;
     }
 
     private List<RemoteFile> inventory(URI origin, String fingerprint, boolean force) throws IOException {

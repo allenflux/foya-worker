@@ -19,12 +19,15 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 /** Read-only client. The only upstream operation implemented is GET /api/tasks/list. */
 public final class P0Client {
     static final int PAGE_SIZE = 1000;
     private static final int MAX_PAGES = 10_000;
     private static final DateTimeFormatter LOCAL_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSS");
+    private static final Pattern STATUS_CODE = Pattern.compile("0|-?[1-9][0-9]*");
+    private enum StatusFilter { SUCCESS, ALL }
     private final HttpClient http;
     private final RetrySleeper retrySleeper;
     private final Duration requestTimeout;
@@ -43,7 +46,11 @@ public final class P0Client {
     }
 
     public record Task(String id, String hashKey, String taskType, BigDecimal fee, Instant createdAt, String feeWarning,
-                       DailyStats.Billing billing) {
+                       DailyStats.Billing billing, String status) {
+        public Task(String id, String hashKey, String taskType, BigDecimal fee, Instant createdAt, String feeWarning,
+                    DailyStats.Billing billing) {
+            this(id, hashKey, taskType, fee, createdAt, feeWarning, billing, "2");
+        }
         public Task(String id, String hashKey, String taskType, BigDecimal fee, Instant createdAt, String feeWarning) {
             this(id, hashKey, taskType, fee, createdAt, feeWarning, null);
         }
@@ -55,12 +62,22 @@ public final class P0Client {
 
     public void pullHour(AppConfig config, String apiKey, ZonedDateTime start, ZonedDateTime end,
                          Consumer<List<Task>> receive, Runnable requested) throws Exception {
+        pullPages(config, apiKey, start, end, StatusFilter.SUCCESS, receive, requested);
+    }
+
+    public void pullAllStatusesHour(AppConfig config, String apiKey, ZonedDateTime start, ZonedDateTime end,
+                                    Consumer<List<Task>> receive, Runnable requested) throws Exception {
+        pullPages(config, apiKey, start, end, StatusFilter.ALL, receive, requested);
+    }
+
+    private void pullPages(AppConfig config, String apiKey, ZonedDateTime start, ZonedDateTime end,
+                           StatusFilter filter, Consumer<List<Task>> receive, Runnable requested) throws Exception {
         long seen = 0;
         Long expectedTotal = null;
         Set<String> pageSignatures = new HashSet<>();
         for (int page = 1; page <= MAX_PAGES; page++) {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-            Page response = request(config, apiKey, start, end, page, PAGE_SIZE, requested);
+            Page response = request(config, apiKey, start, end, filter, page, PAGE_SIZE, requested);
             List<Task> tasks = response.tasks();
             if (response.total() != null) {
                 if (expectedTotal != null && !expectedTotal.equals(response.total()))
@@ -100,7 +117,7 @@ public final class P0Client {
         List<String> rows = new ArrayList<>();
         for (Task task : tasks) {
             StringBuilder row = new StringBuilder();
-            for (String value : List.of(task.id() == null ? "" : task.id(), task.hashKey(), task.taskType(),
+            for (String value : List.of(task.id() == null ? "" : task.id(), task.hashKey(), task.taskType(), task.status(),
                     task.fee() == null ? "<unknown-fee>" : task.fee().stripTrailingZeros().toPlainString(), task.createdAt() == null ? "" : task.createdAt().toString()))
                 row.append(value.length()).append(':').append(value);
             if (task.billing() != null) {
@@ -120,7 +137,7 @@ public final class P0Client {
 
     public Map<String, Object> testConnection(AppConfig config) throws Exception {
         ZonedDateTime start = LocalDate.now(ZoneId.of(config.timezone)).minusDays(1).atStartOfDay(ZoneId.of(config.timezone));
-        Page page = request(config, resolveApiKey(config), start, start.plusHours(1), 1, 1, () -> {});
+        Page page = request(config, resolveApiKey(config), start, start.plusHours(1), StatusFilter.SUCCESS, 1, 1, () -> {});
         long missingFee = page.tasks().stream().filter(task -> task.fee() == null).count();
         long unclassified = page.tasks().stream().filter(task -> task.hashKey().isBlank()).count();
         long missingType = page.tasks().stream().filter(task -> task.taskType().isBlank()).count();
@@ -135,12 +152,13 @@ public final class P0Client {
     }
 
     private Page request(AppConfig config, String apiKey, ZonedDateTime start, ZonedDateTime end,
-                         int page, int pageSize, Runnable requested) throws Exception {
+                         StatusFilter filter, int page, int pageSize, Runnable requested) throws Exception {
         String endpoint = config.p0Endpoint;
         // The upstream compares ISO wall-clock strings and includes both endpoints.
         // Express our half-open hourly window with its inclusive microsecond end.
         ZonedDateTime queryEnd = "datetime".equals(config.p0TimeFormat) ? end.minusNanos(1_000) : end;
-        String query = "status=2&start_time=" + encode(format(start, config.p0TimeFormat))
+        String query = (filter == StatusFilter.SUCCESS ? "status=2&" : "")
+                + "start_time=" + encode(format(start, config.p0TimeFormat))
                 + "&end_time=" + encode(format(queryEnd, config.p0TimeFormat))
                 + "&page=" + page + "&page_size=" + pageSize;
         URI uri = URI.create(endpoint + (endpoint.contains("?") ? "&" : "?") + query);
@@ -176,7 +194,7 @@ public final class P0Client {
             try { document = Json.MAPPER.readTree(response.body()); }
             catch (com.fasterxml.jackson.core.JsonProcessingException e) { throw new IOException("p0 返回无效 JSON，未写入缓存"); }
             try {
-                return decode(document, start.getZone());
+                return decode(document, start.getZone(), filter);
             } catch (IOException | IllegalArgumentException e) {
                 throw new IOException("p0 响应解析失败：" + e.getMessage());
             }
@@ -223,6 +241,10 @@ public final class P0Client {
     }
 
     static Page decode(JsonNode root, ZoneId zone) throws IOException {
+        return decode(root, zone, StatusFilter.SUCCESS);
+    }
+
+    private static Page decode(JsonNode root, ZoneId zone, StatusFilter filter) throws IOException {
         if (root == null || root.isNull()) throw new IOException("响应为空");
         if (root.isObject()) {
             JsonNode code = root.get("code");
@@ -256,8 +278,7 @@ public final class P0Client {
         for (JsonNode row : items) {
             rowIndex++;
             if (!row.isObject()) throw new IOException("任务记录必须为对象");
-            if (row.hasNonNull("status") && !"2".equals(row.path("status").asText()))
-                throw new IOException("status=2 查询中出现非成功任务，请确认接口筛选语义");
+            String status = taskStatus(row, filter);
             String hash = channelHash(row);
             String type = workflow(row);
             JsonNode feeValue = row.get("fee");
@@ -281,9 +302,24 @@ public final class P0Client {
             if (rawTime != null) createdAt = parseTime(rawTime, zone);
             if (id == null && createdAt == null)
                 throw new IOException("任务缺少 id/task_id 或创建时间，无法校验小时边界和重复记录");
-            tasks.add(new Task(id, hash, type, fee, createdAt, feeWarning, P0BillingUsage.read(row)));
+            tasks.add(new Task(id, hash, type, fee, createdAt, feeWarning, P0BillingUsage.read(row), status));
         }
         return new Page(tasks, total, more);
+    }
+
+    private static String taskStatus(JsonNode row, StatusFilter filter) throws IOException {
+        String status = filter == StatusFilter.SUCCESS ? "2" : "";
+        for (String field : List.of("status", "task_status", "taskStatus")) {
+            if (!row.hasNonNull(field)) continue;
+            String value = row.path(field).asText();
+            if (!STATUS_CODE.matcher(value).matches() || (!status.isEmpty() && !status.equals(value))) {
+                // Keep the workflow observation but require a filtered read before counting successes.
+                if (filter == StatusFilter.ALL) return "";
+                throw new IOException("status=2 查询中出现非成功任务，请确认接口筛选语义");
+            }
+            status = value;
+        }
+        return status;
     }
 
     private static final Set<String> DIAGNOSTIC_FIELDS = Set.of("fee", "hash_key", "hashKey", "task_type", "taskType", "type", "task",

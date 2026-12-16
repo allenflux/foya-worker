@@ -5,6 +5,8 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
 /** A complete day of aggregates only. Raw task records and credentials are never cached. */
 public class DailyStats {
@@ -21,6 +23,11 @@ public class DailyStats {
     public List<String> feeWarnings = new ArrayList<>();
     public int requestCount;
     public List<Bucket> buckets = new ArrayList<>();
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    public Map<String, WorkflowObservation> latestWorkflows = new TreeMap<>();
+
+    /** Latest named task per type, with its creation time in ISO UTC. Older summaries omit this field. */
+    public record WorkflowObservation(String workflowName, String createdAt) {}
 
     public record Bucket(String hashKey, String taskType, long count, BigDecimal fee, long missingFeeCount,
                          @JsonInclude(JsonInclude.Include.NON_NULL) Billing billing) {

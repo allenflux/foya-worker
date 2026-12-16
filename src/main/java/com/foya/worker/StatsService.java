@@ -9,12 +9,19 @@ import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
+import java.util.function.BinaryOperator;
 import java.util.function.Consumer;
 
 public final class StatsService {
     private final DailyCacheStore cacheStore;
     private final P0Client client;
     public record Progress(String date, int completedHours, int totalHours, int requests, long count) {}
+    private record WorkflowSample(String name, Instant createdAt) {
+        // Hour and page completion order cannot break ties.
+        static final BinaryOperator<WorkflowSample> LATEST = BinaryOperator.maxBy(
+                Comparator.comparing(WorkflowSample::createdAt).thenComparing(WorkflowSample::name));
+    }
+
     private static final class Aggregate {
         long count;
         long missingFeeCount;
@@ -61,7 +68,7 @@ public final class StatsService {
         String apiKey = P0Client.resolveApiKey(config);
         String fingerprint = fingerprint(config, apiKey);
         if (!force) {
-            DailyStats cached = readDay(config, day, fingerprint, legacyFingerprint(config, apiKey));
+            DailyStats cached = readDay(config, day, fingerprint, billingFingerprint(config, apiKey), legacyFingerprint(config, apiKey));
             if (cached != null) return cached;
         }
         ZonedDateTime start = day.atStartOfDay(zone);
@@ -77,8 +84,10 @@ public final class StatsService {
         AtomicInteger completed = new AtomicInteger();
         AtomicLong count = new AtomicLong();
         Map<DailyStats.BucketKey, Aggregate> totals = new HashMap<>();
+        Map<String, WorkflowSample> latest = new HashMap<>();
         Set<String> feeWarnings = new LinkedHashSet<>();
         Set<String> seenIds = ConcurrentHashMap.newKeySet();
+        Set<String> seenWorkflows = ConcurrentHashMap.newKeySet();
         Consumer<Progress> observer = progress == null ? p -> {} : progress;
         Runnable notifyProgress = () -> observer.accept(new Progress(day.toString(), completed.get(), slices.size(), requests.get(), count.get()));
         notifyProgress.run();
@@ -87,13 +96,10 @@ public final class StatsService {
         List<Future<Void>> futures = new ArrayList<>();
         try {
             for (ZonedDateTime[] slice : slices) futures.add(completions.submit(() -> {
-                client.pullHour(config, apiKey, slice[0], slice[1], rows -> {
+                Runnable requested = () -> { requests.incrementAndGet(); notifyProgress.run(); };
+                Consumer<List<P0Client.Task>> aggregateSuccess = rows -> {
                     for (P0Client.Task task : rows) {
-                        if (task.createdAt() == null)
-                            throw new IllegalArgumentException("p0 任务缺少创建时间，无法安全校验统计日期和小时边界，未写入当天缓存");
-                        // Upstreams often make both ends inclusive. Keep the exact half-open window locally.
-                        if (task.createdAt().isBefore(slice[0].toInstant())
-                                || !task.createdAt().isBefore(slice[1].toInstant())) continue;
+                        if (!inSlice(task, slice)) continue;
                         if (task.id() != null && !seenIds.add(task.id())) continue;
                         synchronized (totals) {
                             var key = DailyStats.BucketKey.from(task.hashKey(), task.taskType(), task.billing());
@@ -102,7 +108,26 @@ public final class StatsService {
                         }
                         count.incrementAndGet();
                     }
-                }, () -> { requests.incrementAndGet(); notifyProgress.run(); });
+                };
+                // A compatible source can omit status. In that case use its filtered result for
+                // the entire hour, so no successes from earlier pages are counted twice.
+                List<P0Client.Task> successes = new ArrayList<>();
+                AtomicBoolean needFiltered = new AtomicBoolean();
+                client.pullAllStatusesHour(config, apiKey, slice[0], slice[1], rows -> {
+                    for (P0Client.Task task : rows) {
+                        if (!inSlice(task, slice)) continue;
+                        if (task.status().isEmpty()) needFiltered.set(true);
+                        if ("2".equals(task.status())) successes.add(task);
+                        String name = task.billing().workflowName();
+                        if (task.taskType().isBlank() || name.isBlank()) continue;
+                        if (task.id() != null && !seenWorkflows.add(task.id())) continue;
+                        synchronized (latest) {
+                            latest.merge(task.taskType(), new WorkflowSample(name, task.createdAt()), WorkflowSample.LATEST);
+                        }
+                    }
+                }, requested);
+                if (needFiltered.get()) client.pullHour(config, apiKey, slice[0], slice[1], aggregateSuccess, requested);
+                else aggregateSuccess.accept(successes);
                 completed.incrementAndGet();
                 notifyProgress.run();
                 return null;
@@ -122,6 +147,8 @@ public final class StatsService {
             result.fetchedAt = Instant.now().toString();
             result.sourceFingerprint = fingerprint;
             result.requestCount = requests.get();
+            latest.forEach((type, sample) -> result.latestWorkflows.put(type,
+                    new DailyStats.WorkflowObservation(sample.name(), sample.createdAt().toString())));
             Comparator<DailyStats.BucketKey> order = Comparator.comparing(DailyStats.BucketKey::hashKey)
                     .thenComparing(DailyStats.BucketKey::taskType)
                     .thenComparing(DailyStats.BucketKey::workflowName)
@@ -145,6 +172,12 @@ public final class StatsService {
         }
     }
 
+    private static boolean inSlice(P0Client.Task task, ZonedDateTime[] slice) {
+        if (task.createdAt() == null)
+            throw new IllegalArgumentException("p0 任务缺少创建时间，无法安全校验统计日期和小时边界，未写入当天缓存");
+        return !task.createdAt().isBefore(slice[0].toInstant()) && task.createdAt().isBefore(slice[1].toInstant());
+    }
+
     /** Returns a complete contiguous range, refusing to label a partial report as complete. */
     public List<DailyStats> cachedDays(AppConfig config, LocalDate endDate, int days) throws IOException {
         List<DailyStats> result = availableCachedDays(config, endDate, days);
@@ -163,10 +196,11 @@ public final class StatsService {
         if (days < 1 || days > 366) throw new IllegalArgumentException("缓存查询天数必须在 1–366 之间");
         String apiKey = P0Client.resolveApiKey(config);
         String fingerprint = fingerprint(config, apiKey);
+        String billing = billingFingerprint(config, apiKey);
         String legacy = legacyFingerprint(config, apiKey);
         List<DailyStats> result = new ArrayList<>();
         for (int i = 0; i < days; i++) {
-            DailyStats stats = readDay(config, endDate.minusDays(i), fingerprint, legacy);
+            DailyStats stats = readDay(config, endDate.minusDays(i), fingerprint, billing, legacy);
             if (stats != null) result.add(stats);
         }
         return result;
@@ -176,12 +210,14 @@ public final class StatsService {
         String apiKey = P0Client.resolveApiKey(config);
         Set<LocalDate> dates = new TreeSet<>(Comparator.reverseOrder());
         dates.addAll(cacheStore.dates(config, fingerprint(config, apiKey)));
+        dates.addAll(cacheStore.dates(config, billingFingerprint(config, apiKey)));
         dates.addAll(cacheStore.dates(config, legacyFingerprint(config, apiKey)));
         return dates.stream().map(date -> Map.<String, Object>of("date", date.toString(), "remote", true)).toList();
     }
 
-    private DailyStats readDay(AppConfig config, LocalDate day, String fingerprint, String legacy) throws IOException {
+    private DailyStats readDay(AppConfig config, LocalDate day, String fingerprint, String billing, String legacy) throws IOException {
         DailyStats result = readDay(config, day, fingerprint);
+        if (result == null) result = readDay(config, day, billing);
         return result == null ? readDay(config, day, legacy) : result;
     }
 
@@ -206,6 +242,10 @@ public final class StatsService {
     }
 
     static String fingerprint(AppConfig config, String apiKey) {
+        return fingerprint(config, apiKey, "iso-microseconds-uuid-billing-all-workflows-v4");
+    }
+
+    static String billingFingerprint(AppConfig config, String apiKey) {
         return fingerprint(config, apiKey, "iso-microseconds-uuid-billing-v3");
     }
 

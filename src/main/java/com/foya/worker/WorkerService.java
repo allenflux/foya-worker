@@ -21,6 +21,8 @@ public final class WorkerService implements AutoCloseable {
     public final ConfigStore configs;
     public final JobManager jobs = new JobManager();
     private final StatsService stats;
+    private final TaskWorkflows taskWorkflows;
+    private volatile String completedWorkflowDay;
     private final ReportService reports = new ReportService();
     private final TelegramClient telegram;
     private final TelegramDirectory directory;
@@ -128,6 +130,7 @@ public final class WorkerService implements AutoCloseable {
     }
     WorkerService(Path dataDir, TelegramClient telegram, TelegramDirectory directory, DailyCacheStore cacheStore) throws IOException {
         configs = new ConfigStore(dataDir); stats = new StatsService(cacheStore); this.telegram = telegram;
+        taskWorkflows = new TaskWorkflows(cacheStore);
         jobs.setRedactor(this::redactSecrets);
         this.directory = directory;
         deliveriesFile = dataDir.resolve("deliveries.json");
@@ -221,12 +224,23 @@ public final class WorkerService implements AutoCloseable {
         AppConfig config = configs.snapshot(); config.validate();
         return jobs.submit("拉取统计", () -> pullRange(config, endDate, force));
     }
+    TaskWorkflows.Snapshot taskWorkflows() throws IOException {
+        return taskWorkflows.read(configs.snapshot());
+    }
+    private DailyStats pullDay(AppConfig config, LocalDate day, boolean force) throws Exception {
+        return stats.pullDay(config, day, force, p -> jobs.progress(
+                p.date() + " 已完成 " + p.completedHours() + "/" + p.totalHours() + " 小时，" + p.requests() + " 次请求", p));
+    }
+    private static String workflowDayKey(AppConfig config, LocalDate day, String fingerprint) {
+        return "workflows:" + day + ":" + fingerprint + ":" + config.cacheUploadUrl;
+    }
     private void pullRange(AppConfig config, LocalDate endDate, boolean force) throws Exception {
         for (int i = 0; i < config.reportDays; i++) {
             LocalDate day = endDate.minusDays(i);
             jobs.progress("正在检查 " + day + " 缓存（" + (i + 1) + "/" + config.reportDays + "）", Map.of("date", day.toString()));
-            stats.pullDay(config, day, force && i == 0, p -> jobs.progress(
-                    p.date() + " 已完成 " + p.completedHours() + "/" + p.totalHours() + " 小时，" + p.requests() + " 次请求", p));
+            DailyStats result = pullDay(config, day, force && i == 0);
+            if (i == 0 && day.equals(LocalDate.now(ZoneId.of(config.timezone)).minusDays(1)))
+                completedWorkflowDay = workflowDayKey(config, day, result.sourceFingerprint);
         }
         report(config, endDate);
         jobs.log("info", "统计缓存已就绪：" + endDate.minusDays(config.reportDays - 1L) + " 至 " + endDate);
@@ -570,19 +584,42 @@ public final class WorkerService implements AutoCloseable {
         }
         return report.text();
     }
-    private void scheduledTick() {
+    // Keep collecting even without a Telegram recipient. Normal report pulls already cover this day.
+    private void scheduleWorkflowDay(AppConfig config, ZonedDateTime now, LocalDate day) throws IOException {
+        if (now.toLocalTime().isBefore(LocalTime.parse(config.sendTime))) return;
+        String fingerprint = StatsService.fingerprint(config, P0Client.resolveApiKey(config));
+        String key = workflowDayKey(config, day, fingerprint);
+        if (key.equals(completedWorkflowDay) || failedPullAttempts.getOrDefault(key, 0) >= 3
+                || now.toInstant().isBefore(nextScheduleAttempts.getOrDefault(key, Instant.MIN))) return;
+        jobs.submit("更新工作流对应表", () -> {
+            try {
+                // Older caches only have success counts and, at most, names for successful tasks.
+                DailyStats cached = pullDay(config, day, false);
+                if (!fingerprint.equals(cached.sourceFingerprint)) pullDay(config, day, true);
+                completedWorkflowDay = key;
+            } catch (Exception e) {
+                failedPullAttempts.merge(key, 1, Integer::sum);
+                nextScheduleAttempts.put(key, Instant.now().plusSeconds(300));
+                throw e;
+            }
+        });
+    }
+    void scheduledTick() {
         try {
             AppConfig config = configs.snapshot();
-            if (!config.scheduleEnabled || jobs.isRunning()) return;
+            if (jobs.isRunning()) return;
             ZonedDateTime now = ZonedDateTime.now(ZoneId.of(config.timezone));
             LocalDate endDate = now.toLocalDate().minusDays(1);
-            List<DeliveryTarget> due = targets(config).stream().filter(target -> {
+            List<DeliveryTarget> due = config.scheduleEnabled ? targets(config).stream().filter(target -> {
                 String time = target.bot().sendTime.isBlank() ? config.sendTime : target.bot().sendTime;
                 String key = deliveryKey(target.config(), endDate);
                 return !now.toLocalTime().isBefore(LocalTime.parse(time)) && !alreadyAttempted(key)
                         && failedPullAttempts.getOrDefault(key, 0) < 3 && !Instant.now().isBefore(nextScheduleAttempts.getOrDefault(key, Instant.MIN));
-            }).toList();
-            if (due.isEmpty()) return;
+            }).toList() : List.of();
+            if (due.isEmpty()) {
+                scheduleWorkflowDay(config, now, endDate);
+                return;
+            }
             due.forEach(t -> nextScheduleAttempts.put(deliveryKey(t.config(), endDate), Instant.now().plusSeconds(300)));
             jobs.submit("定时报表", () -> {
                 try {
